@@ -1,8 +1,4 @@
-"""Generate a comfortable multi-page sample PDF for trying GazeReader."""
-from __future__ import annotations
-
-from pathlib import Path
-
+# A comfortable multi-page sample PDF for trying GazeReader.
 import pymupdf
 
 PARAGRAPHS = [
@@ -30,14 +26,14 @@ PARAGRAPHS = [
 ]
 
 
-def make_sample_pdf(path: Path, pages: int = 6) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def mkSample(path, pages = 6):
+    path.parent.mkdir(parents = True, exist_ok = True)
     doc = pymupdf.open()
     for n in range(pages):
-        page = doc.new_page(width=595, height=842)   # A4
-        page.insert_text((72, 90), f"GazeReader sample · page {n + 1}", fontsize=20)
+        page = doc.new_page(width = 595, height = 842)   # A4
+        page.insert_text((72, 90), f'GazeReader sample · page {n + 1}', fontsize = 20)
         rect = pymupdf.Rect(72, 120, 523, 790)
-        text = "\n\n".join(PARAGRAPHS[(n + i) % len(PARAGRAPHS)] for i in range(4))
-        page.insert_textbox(rect, text, fontsize=13, lineheight=1.55)
+        text = '\n\n'.join(PARAGRAPHS[(n + i) % len(PARAGRAPHS)] for i in range(4))
+        page.insert_textbox(rect, text, fontsize = 13, lineheight = 1.55)
     doc.save(path)
     return path

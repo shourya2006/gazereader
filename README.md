@@ -22,7 +22,8 @@ On first run in camera mode:
 
 1. macOS asks for camera access for the app you launched from (e.g. Terminal). Allow it.
 2. The face model (~3.6 MB, Google MediaPipe) downloads once.
-3. Setup: check your position, then follow 9 dots with your eyes (about 20 seconds).
+3. Setup: check your position, then follow 9 dots and 4 accuracy-check dots with your eyes
+   (about 30 seconds). Space or click to continue.
 
 ### Keys
 
@@ -61,7 +62,7 @@ the dot is". Instead:
 | Module | Role |
 |---|---|
 | `features.py` | Landmarks → iris position within the eye, head pose proxies, blink detection |
-| `calibration.py` | 9-point ridge regression with leave-one-dot-out accuracy estimate |
+| `calibration.py` | Per-axis ridge regression from 9 dots, scored on 4 held-out check dots ([analysis](docs/calibration-analysis.md)) |
 | `filters.py` | One-Euro filter for jitter-free gaze |
 | `pdf_layout.py` | Text line boxes from the PDF, mapped into the viewer layout |
 | `tracker.py` | Which line is being read (sweeps + resync) |
@@ -100,7 +101,8 @@ uv run pytest
 
 ## Known limitations
 
-* Not yet tuned with a live camera; thresholds come from simulation.
+* Calibration is tuned on real sessions (check-dot error ~130 px on a MacBook camera); the
+  reading tracker's thresholds still come from simulation.
 * Two-column PDFs: moving from the bottom of one column to the top of the next relies on resync
   (about 1 second) rather than a sweep.
 * Scanned PDFs without selectable text can't be followed.

@@ -1,15 +1,13 @@
-"""The PDF view: pages stacked vertically, smooth animated scrolling, line highlight."""
-from __future__ import annotations
-
+# The PDF view: pages stacked vertically, smooth animated scrolling, line highlight.
 from collections import OrderedDict
 
 import pymupdf
-from PySide6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QScrollArea, QWidget
 
 from ..controller import Mode
-from ..pdf_layout import LayoutLine, TextLine, build_layout
+from ..pdf_layout import mkLayout
 
 GAP = 16
 MARGIN = 30
@@ -19,64 +17,70 @@ GAZE_DOT = QColor(14, 159, 142, 200)
 
 
 class PagesWidget(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent = None):
         super().__init__(parent)
-        self.doc: pymupdf.Document | None = None
+        self.doc = None
         self.zoom = 1.0
-        self.rects: list[QRectF] = []
-        self.highlight: LayoutLine | None = None
-        self.gaze: QPointF | None = None
-        self.show_debug = False
-        self.debug_lines: list[LayoutLine] = []
-        self._cache: OrderedDict[tuple[int, float], QPixmap] = OrderedDict()
+        self.rects = []
+        self.highlight = None
+        self.gaze = None
+        self.debug = False
+        self.dbgLines = []
+        self.cache = OrderedDict()
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
 
-    def _pixmap(self, i: int) -> QPixmap:
+    def pm(self, i):
         key = (i, round(self.zoom, 4))
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            return self._cache[key]
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+
         dpr = self.devicePixelRatioF()
-        pix = self.doc[i].get_pixmap(matrix=pymupdf.Matrix(self.zoom * dpr, self.zoom * dpr), alpha=False)
+        pix = self.doc[i].get_pixmap(matrix = pymupdf.Matrix(self.zoom * dpr, self.zoom * dpr), alpha = False)
         img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
         qp = QPixmap.fromImage(img)
         qp.setDevicePixelRatio(dpr)
-        self._cache[key] = qp
-        while len(self._cache) > 12:
-            self._cache.popitem(last=False)
-        return qp
+        self.cache[key] = qp
+        while len(self.cache) > 12:
+            self.cache.popitem(last = False)
+        return self.cache[key]
 
-    def paintEvent(self, e) -> None:
+    def paintEvent(self, e):
         p = QPainter(self)
         p.fillRect(e.rect(), QColor(236, 239, 243))
         if self.doc is None:
             return
+
         visible = QRectF(e.rect())
-        for i, r in enumerate(self.rects):
-            if r.intersects(visible):
-                p.drawPixmap(r.topLeft(), self._pixmap(i))
+        for i in range(len(self.rects)):
+            if self.rects[i].intersects(visible):
+                p.drawPixmap(self.rects[i].topLeft(), self.pm(i))
+
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self.show_debug:
+        if self.debug:
             p.setPen(QPen(QColor(14, 159, 142, 90), 1))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            for ln in self.debug_lines:
-                if visible.intersects(QRectF(ln.x0, ln.y0, ln.width, ln.height)):
-                    p.drawRect(QRectF(ln.x0, ln.y0, ln.width, ln.height))
+            for ln in self.dbgLines:
+                box = QRectF(ln.x0, ln.y0, ln.width, ln.height)
+                if visible.intersects(box):
+                    p.drawRect(box)
+
         if self.highlight is not None:
             h = self.highlight
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(HIGHLIGHT)
             p.drawRoundedRect(QRectF(h.x0 - 6, h.y0 - 3, h.width + 12, h.height + 6), 4, 4)
-        if self.show_debug and self.gaze is not None:
+
+        if self.debug and self.gaze is not None:
             p.setPen(QPen(QColor(255, 255, 255), 2))
             p.setBrush(GAZE_DOT)
             p.drawEllipse(self.gaze, 9, 9)
 
 
 class PdfView(QScrollArea):
-    layout_changed = Signal()
+    relaid = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent = None):
         super().__init__(parent)
         self.pages = PagesWidget()
         self.setWidget(self.pages)
@@ -84,108 +88,107 @@ class PdfView(QScrollArea):
         self.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.setFrameShape(QScrollArea.Shape.NoFrame)
         self.mode = Mode.SCROLL
-        self.lines_per_page: list[list[TextLine]] = []
-        self.layout_lines: list[LayoutLine] = []
-        self._anim = QPropertyAnimation(self.verticalScrollBar(), b"value", self)
-        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        self.auto_scrolling = False
-        self._anim.finished.connect(lambda: setattr(self, "auto_scrolling", False))
+        self.perPage = []
+        self.lines = []
+        self.auto = False
+        self.anim = QPropertyAnimation(self.verticalScrollBar(), b'value', self)
+        self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.anim.finished.connect(lambda: setattr(self, 'auto', False))
 
-    # ----- document & layout -----
-    def set_document(self, doc: pymupdf.Document, lines_per_page: list[list[TextLine]]) -> None:
+    def setDoc(self, doc, perPage):
         self.pages.doc = doc
-        self.pages._cache.clear()
-        self.lines_per_page = lines_per_page
-        self.relayout(keep_position=False)
+        self.pages.cache.clear()
+        self.perPage = perPage
+        self.relayout(keep = False)
 
-    def set_mode(self, mode: Mode) -> None:
-        layout_mode_changed = (mode is Mode.PAGE) != (self.mode is Mode.PAGE)
-        page = self.shown_page()
+    def setMode(self, mode):
+        changes = (mode is Mode.PAGE) != (self.mode is Mode.PAGE)
+        page = self.shown()
         self.mode = mode
-        if layout_mode_changed:
-            self.relayout(keep_position=False)
+        if changes:
+            self.relayout(keep = False)
             self.verticalScrollBar().setValue(int(self.pages.rects[page].top() - GAP) if self.pages.rects else 0)
 
-    def relayout(self, keep_position: bool = True) -> None:
+    def relayout(self, keep = True):
         doc = self.pages.doc
         if doc is None:
             return
+
         sb = self.verticalScrollBar()
-        frac = sb.value() / max(1, self.pages.height()) if keep_position else 0.0
+        frac = sb.value() / max(1, self.pages.height()) if keep else 0.0
         vw, vh = self.viewport().width(), self.viewport().height()
         sizes = [(doc[i].rect.width, doc[i].rect.height) for i in range(doc.page_count)]
-        max_w = max(s[0] for s in sizes)
-        max_h = max(s[1] for s in sizes)
+        maxW = max(w for w, _ in sizes)
+        maxH = max(h for _, h in sizes)
+
         rects = []
         if self.mode is Mode.PAGE:
-            # One page per screen: page i lives at y = i * vh, centred.
-            zoom = min((vw - 2 * MARGIN) / max_w, (vh - 2 * GAP) / max_h)
-            for i, (w, h) in enumerate(sizes):
+            # one page per screen: page i lives at y = i * vh, centred
+            zoom = min((vw - 2 * MARGIN) / maxW, (vh - 2 * GAP) / maxH)
+            for i in range(len(sizes)):
+                w, h = sizes[i]
                 rects.append(QRectF((vw - w * zoom) / 2, i * vh + (vh - h * zoom) / 2, w * zoom, h * zoom))
-            total_h = len(sizes) * vh
+            totalH = len(sizes) * vh
         else:
-            zoom = min(MAX_PAGE_W, vw - 2 * MARGIN) / max_w
+            zoom = min(MAX_PAGE_W, vw - 2 * MARGIN) / maxW
             y = GAP
             for w, h in sizes:
                 rects.append(QRectF((vw - w * zoom) / 2, y, w * zoom, h * zoom))
                 y += h * zoom + GAP
-            total_h = y
+            totalH = y
+
         self.pages.zoom = zoom
         self.pages.rects = rects
-        self.pages.setFixedSize(vw, int(total_h))
-        self.layout_lines = build_layout(self.lines_per_page, [(r.left(), r.top(), 0) for r in rects], zoom)
-        self.pages.debug_lines = self.layout_lines
-        if keep_position:
+        self.pages.setFixedSize(vw, int(totalH))
+        self.lines = mkLayout(self.perPage, [(r.left(), r.top()) for r in rects], zoom)
+        self.pages.dbgLines = self.lines
+        if keep:
             sb.setValue(int(frac * self.pages.height()))
         self.pages.update()
-        self.layout_changed.emit()
+        self.relaid.emit()
 
-    def resizeEvent(self, e) -> None:
+    def resizeEvent(self, e):
         super().resizeEvent(e)
         self.relayout()
 
-    # ----- position -----
     @property
-    def scroll_y(self) -> float:
+    def sy(self):
         return float(self.verticalScrollBar().value())
 
-    def shown_page(self) -> int:
+    def shown(self):
         rects = self.pages.rects
         if not rects:
             return 0
-        probe = self.scroll_y + (5 if self.mode is Mode.PAGE else self.viewport().height() / 3)
+        probe = self.sy + (5 if self.mode is Mode.PAGE else self.viewport().height() / 3)
         page = 0
-        for i, r in enumerate(rects):
-            if r.top() - GAP <= probe:
+        for i in range(len(rects)):
+            if rects[i].top() - GAP <= probe:
                 page = i
         return page
 
-    def _page_top(self, i: int) -> float:
-        if self.mode is Mode.PAGE:
-            return i * self.viewport().height()
-        return self.pages.rects[i].top() - GAP
+    def top(self, i):
+        return i * self.viewport().height() if self.mode is Mode.PAGE else self.pages.rects[i].top() - GAP
 
-    # ----- movement -----
-    def animate_to(self, y: float, ms: int = 450) -> None:
+    def goTo(self, y, ms = 450):
         sb = self.verticalScrollBar()
         y = max(sb.minimum(), min(sb.maximum(), int(y)))
-        self._anim.stop()
-        self._anim.setDuration(ms)
-        self._anim.setStartValue(sb.value())
-        self._anim.setEndValue(y)
-        self.auto_scrolling = True
-        self._anim.start()
+        self.anim.stop()
+        self.anim.setDuration(ms)
+        self.anim.setStartValue(sb.value())
+        self.anim.setEndValue(y)
+        self.auto = True
+        self.anim.start()
 
-    def smooth_scroll_by(self, dy: float) -> None:
-        self.animate_to(self.scroll_y + dy, ms=500)
+    def scrollBy(self, dy):
+        self.goTo(self.sy + dy, ms = 500)
 
-    def go_to_page(self, i: int) -> None:
+    def goPage(self, i):
         if self.pages.rects:
             i = max(0, min(len(self.pages.rects) - 1, i))
-            self.animate_to(self._page_top(i), ms=350)
+            self.goTo(self.top(i), ms = 350)
 
-    def next_page(self) -> None:
-        self.go_to_page(self.shown_page() + 1)
+    def nextPg(self):
+        self.goPage(self.shown() + 1)
 
-    def prev_page(self) -> None:
-        self.go_to_page(self.shown_page() - 1)
+    def prevPg(self):
+        self.goPage(self.shown() - 1)

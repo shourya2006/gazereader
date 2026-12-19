@@ -1,123 +1,183 @@
-"""Per-user calibration: map eye features to a point on the screen.
-
-During setup the user looks at 9 dots. For each dot we collect ~1 second of
-feature vectors. We then fit a ridge regression from features to screen
-coordinates. Eye position gets quadratic terms (the eye is a ball, so the
-relation isn't perfectly linear); head features stay linear.
-"""
-from __future__ import annotations
-
+# Per-user calibration: 9 dots to train, 4 check dots to measure honestly.
+# Separate linear ridge models per screen axis (see docs/calibration-analysis.md):
+#   x <- iris u, head turn      y <- iris v, eyelid openness
 import json
-from dataclasses import dataclass, field
-from pathlib import Path
 
 import numpy as np
 
+from .features import NUM_FEATURES
 
-def design_matrix(z: np.ndarray) -> np.ndarray:
-    """z: standardized features (n, 7) -> model inputs with bias and eye quadratics."""
-    u, v = z[:, 0], z[:, 1]
-    head = z[:, 2:]
-    return np.column_stack([np.ones(len(z)), u, v, u * u, v * v, u * v, head])
+MODEL_VERSION = 5
+
+# Minimum spread per feature. The head barely moves during the dots, so without a
+# floor any head movement while reading looks enormous and blows up the prediction.
+FEATURE_FLOORS = np.array([0.01, 0.01, 0.02, 0.02, 0.02, 0.02, 0.005, 0.01])
+
+X_FEATURES = (0, 2)   # eyeU, noseX
+Y_FEATURES = (1, 7)   # eyeV, openness
+ALPHAS = (0.3, 1.0, 3.0, 10.0, 30.0)
 
 
-def _ridge(X: np.ndarray, Y: np.ndarray, alpha: float) -> np.ndarray:
+def mat(z, cols):
+    return np.column_stack([np.ones(len(z))] + [z[:, c] for c in cols])
+
+
+def ridge(X, y, alpha):
     penalty = alpha * np.eye(X.shape[1])
-    penalty[0, 0] = 0.0  # don't shrink the bias
-    return np.linalg.solve(X.T @ X + penalty, X.T @ Y)
+    penalty[0, 0] = 0.0   # don't shrink the bias
+    return np.linalg.solve(X.T @ X + penalty, X.T @ y)
 
 
-@dataclass
+def scale(X):
+    return X.mean(axis = 0), np.maximum(X.std(axis = 0), FEATURE_FLOORS)
+
+
 class GazeCalibration:
-    mean: np.ndarray
-    std: np.ndarray
-    weights: np.ndarray            # (n_terms, 2)
-    screen_w: float
-    screen_h: float
-    loo_error_px: float = float("nan")   # leave-one-dot-out error, in screen pixels
-    alpha: float = 1.0
+    def __init__(self, mean, std, wx, wy, sw, sh, alpha = 1.0,
+                 looErr = float('nan'), valErr = float('nan'),
+                 xf = X_FEATURES, yf = Y_FEATURES):
+        self.mean = mean
+        self.std = std
+        self.wx = wx
+        self.wy = wy
+        self.sw = sw
+        self.sh = sh
+        self.alpha = alpha
+        self.looErr = looErr   # leave-one-dot-out on the 9 dots (pessimistic)
+        self.valErr = valErr   # on the 4 check dots (honest)
+        self.xf = tuple(xf)
+        self.yf = tuple(yf)
 
-    def predict(self, vector: np.ndarray) -> tuple[float, float]:
-        z = ((np.atleast_2d(vector) - self.mean) / self.std)
-        x, y = (design_matrix(z) @ self.weights)[0]
-        return float(x), float(y)
+    @property
+    def err(self):
+        return self.valErr if np.isfinite(self.valErr) else self.looErr
 
-    # ----- persistence -----
-    def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def predict(self, vector):
+        z = (np.atleast_2d(vector) - self.mean) / self.std
+        x = mat(z, self.xf) @ self.wx
+        y = mat(z, self.yf) @ self.wy
+        return float(x[0]), float(y[0])
+
+    def save(self, path):
+        path.parent.mkdir(parents = True, exist_ok = True)
         path.write_text(json.dumps({
-            "mean": self.mean.tolist(), "std": self.std.tolist(),
-            "weights": self.weights.tolist(),
-            "screen_w": self.screen_w, "screen_h": self.screen_h,
-            "loo_error_px": self.loo_error_px, "alpha": self.alpha,
-        }, indent=2))
+            'version': MODEL_VERSION, 'alpha': self.alpha,
+            'xf': list(self.xf), 'yf': list(self.yf),
+            'mean': self.mean.tolist(), 'std': self.std.tolist(),
+            'wx': self.wx.tolist(), 'wy': self.wy.tolist(),
+            'sw': self.sw, 'sh': self.sh,
+            'looErr': self.looErr, 'valErr': self.valErr,
+        }, indent = 2))
 
-    @classmethod
-    def load(cls, path: Path) -> "GazeCalibration | None":
+    @staticmethod
+    def load(path):
+        # None if missing, broken or from an older version -> forces a fresh setup
         try:
             d = json.loads(path.read_text())
-            return cls(np.array(d["mean"]), np.array(d["std"]), np.array(d["weights"]),
-                       d["screen_w"], d["screen_h"], d.get("loo_error_px", float("nan")),
-                       d.get("alpha", 1.0))
-        except (OSError, KeyError, ValueError):
+            if d.get('version') != MODEL_VERSION or len(d['mean']) != NUM_FEATURES:
+                return None
+            return GazeCalibration(np.array(d['mean']), np.array(d['std']),
+                                   np.array(d['wx']), np.array(d['wy']),
+                                   d['sw'], d['sh'], d['alpha'],
+                                   d.get('looErr', float('nan')), d.get('valErr', float('nan')),
+                                   d['xf'], d['yf'])
+        except (OSError, KeyError, ValueError, TypeError):
             return None
 
 
-@dataclass
 class CalibrationSession:
-    """Collects samples while the user looks at each target dot."""
+    def __init__(self, sw, sh):
+        self.sw = sw
+        self.sh = sh
+        self.samples = {}
+        self.targets = {}
+        self.validation = set()
 
-    screen_w: float
-    screen_h: float
-    samples: dict[int, list[np.ndarray]] = field(default_factory=dict)
-    targets: dict[int, tuple[float, float]] = field(default_factory=dict)
+    def add(self, tid, xy, vector, validation = False):
+        self.targets[tid] = xy
+        if validation:
+            self.validation.add(tid)
+        self.samples.setdefault(tid, []).append(np.asarray(vector, dtype = float))
 
-    def add(self, target_id: int, target_xy: tuple[float, float], vector: np.ndarray) -> None:
-        self.targets[target_id] = target_xy
-        self.samples.setdefault(target_id, []).append(np.asarray(vector, dtype=float))
+    def tIds(self):
+        return [t for t, v in self.samples.items() if v and t not in self.validation]
 
-    def _arrays(self, exclude: int | None = None):
+    def vIds(self):
+        return [t for t, v in self.samples.items() if v and t in self.validation]
+
+    def arr(self, ids):
         X, Y = [], []
-        for tid, vecs in self.samples.items():
-            if tid == exclude or not vecs:
-                continue
-            V = np.array(vecs)
-            # Drop the samples furthest from the median (stray glances, half blinks).
-            med = np.median(V, axis=0)
-            dist = np.linalg.norm((V - med) / (V.std(axis=0) + 1e-9), axis=1)
-            keep = dist <= np.quantile(dist, 0.8) if len(V) >= 5 else np.ones(len(V), bool)
-            X.append(V[keep])
-            Y.append(np.tile(self.targets[tid], (int(keep.sum()), 1)))
+        for tid in ids:
+            V = np.array(self.samples[tid])
+            # drop the 20% furthest from the median (stray glances, half blinks)
+            if len(V) >= 5:
+                med = np.median(V, axis = 0)
+                dist = np.linalg.norm((V - med) / np.maximum(V.std(axis = 0), 1e-9), axis = 1)
+                V = V[dist <= np.quantile(dist, 0.8)]
+            X.append(V)
+            Y.append(np.tile(self.targets[tid], (len(V), 1)))
         return np.vstack(X), np.vstack(Y)
 
-    def fit(self, alpha: float = 1.0) -> GazeCalibration:
-        if len([v for v in self.samples.values() if v]) < 5:
-            raise ValueError("need samples for at least 5 targets")
-        X, Y = self._arrays()
-        mean, std = X.mean(axis=0), X.std(axis=0) + 1e-9
-        W = _ridge(design_matrix((X - mean) / std), Y, alpha)
-        cal = GazeCalibration(mean, std, W, self.screen_w, self.screen_h, alpha=alpha)
-        cal.loo_error_px = self.leave_one_out_error(alpha)
-        return cal
+    def fitOn(self, ids, alpha):
+        X, Y = self.arr(ids)
+        mean, std = scale(X)
+        Z = (X - mean) / std
+        wx = ridge(mat(Z, X_FEATURES), Y[:, 0], alpha)
+        wy = ridge(mat(Z, Y_FEATURES), Y[:, 1], alpha)
+        return mean, std, wx, wy
 
-    def leave_one_out_error(self, alpha: float = 1.0) -> float:
-        """Honest accuracy estimate: predict each dot from a model fitted without it."""
+    def dotErr(self, model, tid):
+        mean, std, wx, wy = model
+        Z = (np.array(self.samples[tid]) - mean) / std
+        px = np.median(mat(Z, X_FEATURES) @ wx)
+        py = np.median(mat(Z, Y_FEATURES) @ wy)
+        tx, ty = self.targets[tid]
+        return float(np.hypot(px - tx, py - ty))
+
+    def loo(self, alpha = 1.0):
+        ids = self.tIds()
         errs = []
-        for tid, vecs in self.samples.items():
-            if not vecs:
-                continue
-            X, Y = self._arrays(exclude=tid)
-            mean, std = X.mean(axis=0), X.std(axis=0) + 1e-9
-            W = _ridge(design_matrix((X - mean) / std), Y, alpha)
-            pred = design_matrix((np.array(vecs) - mean) / std) @ W
-            errs.append(np.linalg.norm(np.median(pred, axis=0) - np.array(self.targets[tid])))
+        for t in ids:
+            model = self.fitOn([i for i in ids if i != t], alpha)
+            errs.append(self.dotErr(model, t))
         return float(np.mean(errs))
 
+    def fit(self):
+        train = self.tIds()
+        if len(train) < 5:
+            raise ValueError('need samples for at least 5 targets')
 
-def nine_point_targets(w: float, h: float, margin: float = 0.08) -> list[tuple[float, float]]:
-    """Target dots (in the calibration window's coordinates), centre first."""
+        alpha = min(ALPHAS, key = self.loo)
+        loo = self.loo(alpha)
+
+        val = float('nan')
+        checks = self.vIds()
+        if checks:
+            model = self.fitOn(train, alpha)
+            val = float(np.mean([self.dotErr(model, t) for t in checks]))
+
+        # final model uses every dot, check dots included
+        mean, std, wx, wy = self.fitOn(train + checks, alpha)
+        return GazeCalibration(mean, std, wx, wy, self.sw, self.sh, alpha, loo, val)
+
+    def saveRaw(self, path):
+        # raw numbers only (no images), for offline analysis
+        path.parent.mkdir(parents = True, exist_ok = True)
+        path.write_text(json.dumps({
+            'screen': [self.sw, self.sh],
+            'targets': {str(k): v for k, v in self.targets.items()},
+            'validation': sorted(self.validation),
+            'samples': {str(k): [s.tolist() for s in v] for k, v in self.samples.items()},
+        }))
+
+
+def ninePts(w, h, margin = 0.08):
     xs = [margin * w, w / 2, (1 - margin) * w]
     ys = [margin * h, h / 2, (1 - margin) * h]
     pts = [(x, y) for y in ys for x in xs]
     centre = pts.pop(4)
     return [centre] + pts
+
+
+def checkPts(w, h):
+    return [(0.3 * w, 0.3 * h), (0.7 * w, 0.3 * h), (0.7 * w, 0.7 * h), (0.3 * w, 0.7 * h)]

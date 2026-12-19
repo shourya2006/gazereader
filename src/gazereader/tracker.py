@@ -1,233 +1,213 @@
-"""Reading tracker: which text line is the person reading right now?
-
-Webcam gaze is only accurate to a few lines, so we don't trust "where the dot
-is" on its own. We combine two signals:
-
-1. Return sweeps (relative). When you finish a line, your eyes jump far to the
-   left to start the next one. Each sweep moves us forward exactly one line,
-   no matter how noisy the vertical estimate is.
-2. Resync (absolute). If the gaze sits clearly on a different line for a
-   while (jumping back to re-read, skipping ahead), we move there. Short
-   glances are ignored, so peeking at a figure doesn't count as reading it.
-
-Works in the viewer's layout coordinates (pages stacked vertically), so
-scrolling doesn't change line positions.
-"""
-from __future__ import annotations
-
+# Which text line is the person reading right now?
+#
+# Webcam gaze is only good to a few lines, so two signals are combined:
+#   sweeps - at the end of a line the eyes jump far left; each sweep = next line
+#   resync - if the gaze clearly sits on another line for a while, move there
+# Works in layout coordinates (pages stacked), so scrolling doesn't move lines.
 from bisect import bisect_left
 from collections import deque
-from dataclasses import dataclass
 
 import numpy as np
 
-from .pdf_layout import LayoutLine
 
-
-@dataclass
 class TrackerParams:
-    history_s: float = 2.5
-    init_hold_s: float = 0.5        # steady gaze needed to pick the first line
-    resync_window_s: float = 0.8    # median window for the absolute estimate
-    big_jump_lines: int = 3         # disagreement this large...
-    big_jump_hold_s: float = 1.0    # ...held this long -> resync
-    small_jump_hold_s: float = 3.0  # 1-2 line disagreement held this long -> resync
-    sweep_window_s: float = 0.4
-    sweep_min_frac: float = 0.35    # leftward jump, as a fraction of line width
-    sweep_min_px: float = 120.0
-    sweep_debounce_s: float = 0.6
-    on_text_window_s: float = 1.0
-    on_text_fraction: float = 0.6
-    off_text_lines: float = 4.0     # further than this from any line = not on text
-    gaze_timeout_s: float = 0.6     # no valid gaze for this long = not reading
+    def __init__(self):
+        self.histS = 2.5
+        self.initS = 0.5        # steady gaze needed to pick the first line
+        self.winS = 0.8    # median window for the absolute estimate
+        self.bigN = 3       # this many lines away...
+        self.bigS = 1.0     # ...for this long -> resync
+        self.smallS = 3.0   # 1-2 lines away on balance for this long -> resync
+        self.sweepWin = 0.4
+        self.sweepFrac = 0.35    # leftward jump as a fraction of the line width
+        self.sweepPx = 120.0
+        self.debounce = 0.6
+        self.textWin = 1.0
+        self.textFrac = 0.6
+        self.offN = 4.0     # further than this from any line = not on text
+        self.timeout = 0.6     # no gaze for this long = not reading
 
 
-@dataclass(frozen=True)
 class TrackerOutput:
-    line_id: int | None
-    progress: float      # 0..1, how far along the current line the gaze is
-    reading: bool        # gaze is on the text, near the current line
-    event: str | None    # "init" | "sweep" | "resync" | None
+    def __init__(self, lineId, prog, reading, event):
+        self.lineId = lineId
+        self.prog = prog   # 0..1 along the current line
+        self.reading = reading
+        self.event = event         # 'init' | 'sweep' | 'resync' | None
 
 
 class ReadingTracker:
-    def __init__(self, lines: list[LayoutLine] | None = None, params: TrackerParams | None = None):
+    def __init__(self, lines = None, params = None):
         self.p = params or TrackerParams()
-        self.lines: list[LayoutLine] = []
-        self.line_id: int | None = None
-        self.set_lines(lines or [])
+        self.lines = []
+        self.lineId = None
+        self.setLines(lines or [])
         self.reset()
 
-    # ----- setup -----
-    def set_lines(self, lines: list[LayoutLine]) -> None:
-        """Call whenever the layout changes (zoom, resize, mode). Keeps the current line."""
+    def setLines(self, lines):
+        # call whenever the layout changes; keeps the current line
         self.lines = lines
-        self._line_h = float(np.median([l.height for l in lines])) if lines else 16.0
-        self._by_cy = sorted(range(len(lines)), key=lambda i: lines[i].cy)
-        self._cys = [lines[i].cy for i in self._by_cy]
-        if self.line_id is not None and self.line_id >= len(lines):
-            self.line_id = None
+        self.lineH = float(np.median([l.height for l in lines])) if lines else 16.0
+        self.byCy = sorted(range(len(lines)), key = lambda i: lines[i].cy)
+        self.cys = [lines[i].cy for i in self.byCy]
+        if self.lineId is not None and self.lineId >= len(lines):
+            self.lineId = None
 
-    def reset(self) -> None:
-        self.line_id = None
-        self._hist: deque[tuple[float, float, float]] = deque()
-        self._disagree_since: float | None = None
-        self._offsets: deque[tuple[float, int]] = deque()
-        self._last_sweep_t = -1e9
-        self._last_valid_t = -1e9
-        self._suppress_until = -1e9
-        self._first_t: float | None = None
+    def reset(self):
+        self.lineId = None
+        self.hist = deque()
+        self.offs = deque()
+        self.since = None
+        self.sweepT = -1e9
+        self.seenT = -1e9
+        self.until = -1e9
 
-    def suppress(self, until_t: float) -> None:
-        """Ignore gaze until `until_t` (e.g. while the page is scrolling)."""
-        self._suppress_until = until_t
-        self._hist.clear()
-        self._offsets.clear()
-        self._disagree_since = None
+    def suppress(self, until):
+        # ignore gaze while the page is moving
+        self.until = until
+        self.hist.clear()
+        self.offs.clear()
+        self.since = None
 
-    def jump_to(self, line_id: int) -> None:
-        if 0 <= line_id < len(self.lines):
-            self.line_id = line_id
-            self._disagree_since = None
-            self._offsets.clear()
+    def jumpTo(self, lineId):
+        if 0 <= lineId < len(self.lines):
+            self.lineId = lineId
+            self.since = None
+            self.offs.clear()
 
-    # ----- geometry helpers -----
-    def nearest_line(self, x: float, y: float) -> tuple[int | None, float]:
-        """Nearest line to (x, y), preferring lines that span x. Returns (id, distance in lines)."""
+    def nearest(self, x, y):
         if not self.lines:
-            return None, float("inf")
-        k = bisect_left(self._cys, y)
-        lo, hi = max(0, k - 12), min(len(self._cys), k + 12)
-        best, best_d = None, float("inf")
-        for j in range(lo, hi):
-            ln = self.lines[self._by_cy[j]]
+            return None, float('inf')
+
+        k = bisect_left(self.cys, y)
+        best, bestD = None, float('inf')
+        for j in range(max(0, k - 12), min(len(self.cys), k + 12)):
+            ln = self.lines[self.byCy[j]]
             margin = 0.15 * ln.width
             dx = 0.0 if ln.x0 - margin <= x <= ln.x1 + margin else min(abs(x - ln.x0), abs(x - ln.x1))
             d = abs(y - ln.cy) + 3.0 * dx   # strongly prefer the right column
-            if d < best_d:
-                best, best_d = ln.id, d
-        return best, best_d / self._line_h
+            if d < bestD:
+                best, bestD = ln.id, d
+        return best, bestD / self.lineH
 
-    # ----- main update -----
-    def update(self, t: float, gaze: tuple[float, float] | None) -> TrackerOutput:
+    def update(self, t, gaze = None):
         p = self.p
-        if t < self._suppress_until:
-            return self._output(reading=self.line_id is not None, event=None)
+        if t < self.until:
+            return self.output(self.lineId is not None, None)
 
         if gaze is not None:
-            self._hist.append((t, gaze[0], gaze[1]))
-            self._last_valid_t = t
-            if self._first_t is None:
-                self._first_t = t
-        while self._hist and self._hist[0][0] < t - p.history_s:
-            self._hist.popleft()
+            self.hist.append((t, gaze[0], gaze[1]))
+            self.seenT = t
+        while self.hist and self.hist[0][0] < t - p.histS:
+            self.hist.popleft()
 
-        if not self._hist or t - self._last_valid_t > p.gaze_timeout_s:
-            self._disagree_since = None
-            return self._output(reading=False, event=None)
+        if not self.hist or t - self.seenT > p.timeout:
+            self.since = None
+            return self.output(False, None)
 
         event = None
-        recent = [(x, y) for (tt, x, y) in self._hist if tt >= t - p.resync_window_s]
-        mx, my = np.median(recent, axis=0)
-        cand, cand_dist = self.nearest_line(mx, my)
-        on_text = cand is not None and cand_dist <= p.off_text_lines
+        recent = [(x, y) for tt, x, y in self.hist if tt >= t - p.winS]
+        mx, my = np.median(recent, axis = 0)
+        cand, dist = self.nearest(mx, my)
+        near = cand is not None and dist <= p.offN
 
-        # 1) First line
-        if self.line_id is None:
-            span = self._hist[-1][0] - self._hist[0][0]
-            if on_text and span >= p.init_hold_s:
-                self.line_id = cand
-                event = "init"
-            return self._output(reading=self.line_id is not None and on_text, event=event)
 
-        # 2) Return sweep -> next line
-        if gaze is not None and self._detect_sweep(t):
-            if self.line_id + 1 < len(self.lines):
-                self.line_id += 1
-                event = "sweep"
-            self._last_sweep_t = t
-            self._disagree_since = None
+        # first line
+        if self.lineId is None:
+            span = self.hist[-1][0] - self.hist[0][0]
+            if near and span >= p.initS:
+                self.lineId = cand
+                event = 'init'
+            return self.output(self.lineId is not None and near, event)
 
-        # 3a) Big resync: gaze clearly and persistently sits several lines away
-        #     (jumping back to re-read, skipping ahead).
-        elif on_text and cand is not None and abs(cand - self.line_id) >= p.big_jump_lines:
-            if self._disagree_since is None:
-                self._disagree_since = t
-            elif t - self._disagree_since >= p.big_jump_hold_s:
-                self.line_id = cand
-                event = "resync"
-                self._disagree_since = None
-                self._offsets.clear()
+
+        # return sweep -> next line
+        if gaze is not None and self.isSweep(t):
+            if self.lineId + 1 < len(self.lines):
+                self.lineId += 1
+                event = 'sweep'
+            self.sweepT = t
+            self.since = None
+
+        # big resync: gaze sits several lines away for a while (re-reading, skipping)
+        elif near and cand is not None and abs(cand - self.lineId) >= p.bigN:
+            if self.since is None:
+                self.since = t
+            elif t - self.since >= p.bigS:
+                self.lineId = cand
+                event = 'resync'
+                self.since = None
+                self.offs.clear()
         else:
-            self._disagree_since = None
+            self.since = None
 
-        # 3b) Small drift correction: if over the last few seconds the gaze has sat,
-        #     on balance, one or two lines away from where we think we are, shift.
-        #     Using the median offset means noise can't keep resetting this.
-        if on_text and cand is not None and event is None:
-            self._offsets.append((t, cand - self.line_id))
-            while self._offsets and self._offsets[0][0] < t - p.small_jump_hold_s:
-                self._offsets.popleft()
-            span = self._offsets[-1][0] - self._offsets[0][0]
-            if span >= 0.9 * p.small_jump_hold_s:
-                shift = int(round(float(np.median([o for _, o in self._offsets]))))
-                if shift != 0 and 0 <= self.line_id + shift < len(self.lines):
-                    self.line_id += shift
-                    event = "resync"
-                    self._offsets.clear()
 
-        return self._output(reading=self._on_text_recently(t), event=event)
+        # small drift: median offset over the last few seconds, so noise can't reset it
+        if near and cand is not None and event is None:
+            self.offs.append((t, cand - self.lineId))
+            while self.offs and self.offs[0][0] < t - p.smallS:
+                self.offs.popleft()
+            span = self.offs[-1][0] - self.offs[0][0]
+            if span >= 0.9 * p.smallS:
+                shift = int(round(float(np.median([o for _, o in self.offs]))))
+                if shift != 0 and 0 <= self.lineId + shift < len(self.lines):
+                    self.lineId += shift
+                    event = 'resync'
+                    self.offs.clear()
 
-    # ----- internals -----
-    def _detect_sweep(self, t: float) -> bool:
+        return self.output(self.onText(t), event)
+
+    def isSweep(self, t):
         p = self.p
-        if t - self._last_sweep_t < p.sweep_debounce_s:
+        if t - self.sweepT < p.debounce:
             return False
-        ln = self.lines[self.line_id]
-        window = [(tt, x, y) for (tt, x, y) in self._hist if tt >= t - p.sweep_window_s]
+
+        ln = self.lines[self.lineId]
+        window = [(tt, x, y) for tt, x, y in self.hist if tt >= t - p.sweepWin]
         if len(window) < 3:
             return False
-        i_peak = int(np.argmax([x for _, x, _ in window]))
-        if i_peak >= len(window) - 1:
-            return False
-        _, x_peak, _ = window[i_peak]
-        # Use medians of a few samples so one noisy frame can't fake or block a sweep.
-        y_peak = float(np.median([y for _, _, y in window[max(0, i_peak - 2):i_peak + 1]]))
-        x_now = float(np.median([x for _, x, _ in window[-3:]]))
-        y_now = float(np.median([y for _, _, y in window[-3:]]))
-        jump = x_peak - x_now
-        min_jump = max(p.sweep_min_frac * ln.width, p.sweep_min_px)
-        dy = (y_now - y_peak) / self._line_h
-        nxt = self.lines[self.line_id + 1] if self.line_id + 1 < len(self.lines) else None
-        lands_on_next = nxt is not None and abs(y_now - nxt.cy) <= 1.5 * self._line_h
-        return (
-            jump >= min_jump
-            and x_peak >= ln.x0 + 0.5 * ln.width   # we were at the end of the line
-            and x_now <= ln.x0 + 0.5 * ln.width    # and landed near the start
-            # roughly one line down, or onto the next line wherever it is (e.g. next page)
-            and (-1.5 <= dy <= 3.5 or lands_on_next)
-        )
 
-    def _on_text_recently(self, t: float) -> bool:
+        ip = int(np.argmax([x for _, x, _ in window]))
+        if ip >= len(window) - 1:
+            return False
+
+        # medians of a few samples so one noisy frame can't fake or block a sweep
+        xPeak = window[ip][1]
+        yPeak = float(np.median([y for _, _, y in window[max(0, ip - 2):ip + 1]]))
+        xNow = float(np.median([x for _, x, _ in window[-3:]]))
+        yNow = float(np.median([y for _, _, y in window[-3:]]))
+
+        jump = xPeak - xNow
+        need = max(p.sweepFrac * ln.width, p.sweepPx)
+        dy = (yNow - yPeak) / self.lineH
+        nxt = self.lines[self.lineId + 1] if self.lineId + 1 < len(self.lines) else None
+        onNext = nxt is not None and abs(yNow - nxt.cy) <= 1.5 * self.lineH
+
+        mid = ln.x0 + 0.5 * ln.width
+        # was at the end of the line, landed near the start, about one line down
+        # (or onto the next line wherever it is, e.g. the next page)
+        return jump >= need and xPeak >= mid and xNow <= mid and (-1.5 <= dy <= 3.5 or onNext)
+
+    def onText(self, t):
         p = self.p
-        ln = self.lines[self.line_id]
-        pts = [(x, y) for (tt, x, y) in self._hist if tt >= t - p.on_text_window_s]
+        ln = self.lines[self.lineId]
+        pts = [(x, y) for tt, x, y in self.hist if tt >= t - p.textWin]
         if not pts:
             return False
-        near = sum(
-            1 for x, y in pts
-            if ln.x0 - 0.2 * ln.width <= x <= ln.x1 + 0.2 * ln.width
-            and abs(y - ln.cy) <= p.off_text_lines * self._line_h
-        )
-        return near / len(pts) >= p.on_text_fraction
 
-    def _progress(self) -> float:
-        if self.line_id is None or not self._hist:
+        cnt = 0
+        for x, y in pts:
+            if ln.x0 - 0.2 * ln.width <= x <= ln.x1 + 0.2 * ln.width and abs(y - ln.cy) <= p.offN * self.lineH:
+                cnt += 1
+        return cnt / len(pts) >= p.textFrac
+
+    def prog(self):
+        if self.lineId is None or not self.hist:
             return 0.0
-        ln = self.lines[self.line_id]
-        t_last = self._hist[-1][0]
-        xs = [x for (tt, x, _) in self._hist if tt >= t_last - 0.25]
+        ln = self.lines[self.lineId]
+        last = self.hist[-1][0]
+        xs = [x for tt, x, _ in self.hist if tt >= last - 0.25]
         return float(np.clip((np.median(xs) - ln.x0) / max(ln.width, 1.0), 0.0, 1.0))
 
-    def _output(self, reading: bool, event: str | None) -> TrackerOutput:
-        return TrackerOutput(self.line_id, self._progress(), reading, event)
+    def output(self, reading, event):
+        return TrackerOutput(self.lineId, self.prog(), reading, event)

@@ -1,77 +1,75 @@
 import numpy as np
 
-from gazereader.sim import make_lines, read_lines, stare
+from gazereader.sim import mkLines, readSim, stare
 from gazereader.tracker import ReadingTracker
 
 
 def run(tracker, trace):
-    outs = []
+    res = []
     for t, g, *rest in trace:
-        outs.append((t, tracker.update(t, g), rest[0] if rest else None))
-    return outs
+        res.append((t, tracker.update(t, g), rest[0] if rest else None))
+    return res
 
 
-def test_follows_reading_line_by_line_despite_vertical_noise():
-    lines = make_lines(40)
+def testFollow():
+    lines = mkLines(40)
     tr = ReadingTracker(lines)
-    outs = run(tr, read_lines(lines, start=2, count=25, noise_y=28))  # ~1 line of noise
-    after_init = [(o.line_id, true) for _, o, true in outs if o.line_id is not None]
-    exact = np.mean([lid == true for lid, true in after_init])
-    within_one = np.mean([abs(lid - true) <= 1 for lid, true in after_init])
+    res = run(tr, readSim(lines, start = 2, count = 25, ny = 28))   # ~1 line of noise
+    pairs = [(o.lineId, true) for _, o, true in res if o.lineId is not None]
+    exact = np.mean([lid == true for lid, true in pairs])
+    within = np.mean([abs(lid - true) <= 1 for lid, true in pairs])
     assert exact > 0.75, exact
-    assert within_one > 0.95, within_one
-    assert abs(tr.line_id - 26) <= 1
+    assert within > 0.95, within
+    assert abs(tr.lineId - 26) <= 1
 
 
-def test_sweeps_carry_reading_even_with_calibration_bias():
-    """A constant vertical offset (calibration bias) must not stop line-by-line progress."""
-    lines = make_lines(40)
+def testBias():
+    lines = mkLines(40)
     tr = ReadingTracker(lines)
-    tr.jump_to(5)
-    outs = run(tr, read_lines(lines, start=5, count=10, bias_y=25, noise_y=10))
-    assert sum(o.event == "sweep" for _, o, _ in outs) >= 8
-    assert abs(tr.line_id - 14) <= 2
+    tr.jumpTo(5)
+    res = run(tr, readSim(lines, start = 5, count = 10, bias = 25, ny = 10))
+    assert sum(o.event == 'sweep' for _, o, _ in res) >= 8
+    assert abs(tr.lineId - 14) <= 2
 
 
-def test_quick_glance_elsewhere_does_not_move_the_line():
-    lines = make_lines(40)
+def testGlance():
+    lines = mkLines(40)
     tr = ReadingTracker(lines)
-    outs = run(tr, read_lines(lines, start=5, count=3))
-    t = outs[-1][0]
-    assert tr.line_id in (6, 7, 8)
-    before = tr.line_id
+    res = run(tr, readSim(lines, start = 5, count = 3))
+    t = res[-1][0]
+    assert tr.lineId in (6, 7, 8)
+    before = tr.lineId
     far = lines[30]
-    for tt, g in stare(far.cx, far.cy, 0.6, t0=t + 0.03):   # 0.6 s peek at line 30
+    for tt, g in stare(far.cx, far.cy, 0.6, t0 = t + 0.03):   # 0.6 s peek at line 30
         tr.update(tt, g)
-    assert tr.line_id == before
+    assert tr.lineId == before
 
 
-def test_going_back_to_reread_resyncs_backwards():
-    lines = make_lines(40)
+def testReread():
+    lines = mkLines(40)
     tr = ReadingTracker(lines)
-    tr.jump_to(20)
+    tr.jumpTo(20)
     back = lines[12]
-    for tt, g in stare(back.cx, back.cy, 2.0, t0=0.0, noise=10):
+    for tt, g in stare(back.cx, back.cy, 2.0, t0 = 0.0, noise = 10):
         tr.update(tt, g)
-    assert abs(tr.line_id - 12) <= 1
+    assert abs(tr.lineId - 12) <= 1
 
 
-def test_not_reading_when_gaze_disappears():
-    lines = make_lines(40)
+def testGazeLost():
+    lines = mkLines(40)
     tr = ReadingTracker(lines)
-    outs = run(tr, read_lines(lines, start=0, count=2))
-    t = outs[-1][0]
-    assert outs[-1][1].reading
-    out = tr.update(t + 1.0, None)
-    assert not out.reading
+    res = run(tr, readSim(lines, start = 0, count = 2))
+    t = res[-1][0]
+    assert res[-1][1].reading
+    assert not tr.update(t + 1.0, None).reading
 
 
-def test_suppress_ignores_gaze_during_scroll():
-    lines = make_lines(40)
+def testSuppress():
+    lines = mkLines(40)
     tr = ReadingTracker(lines)
-    tr.jump_to(10)
-    tr.suppress(until_t=1.0)
+    tr.jumpTo(10)
+    tr.suppress(1.0)
     far = lines[35]
-    for tt, g in stare(far.cx, far.cy, 0.9, t0=0.0):
+    for tt, g in stare(far.cx, far.cy, 0.9, t0 = 0.0):
         tr.update(tt, g)
-    assert tr.line_id == 10
+    assert tr.lineId == 10

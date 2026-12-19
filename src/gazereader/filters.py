@@ -1,60 +1,55 @@
-"""Smoothing for the gaze signal.
-
-The One-Euro filter (Casiez et al., CHI 2012) smooths heavily when the signal is
-nearly still (removes jitter while you read one spot) and lightly when it moves
-fast (so a deliberate jump of the eyes is not delayed much).
-"""
-from __future__ import annotations
-
+# One-Euro filter (Casiez et al., CHI 2012): smooths a lot when the gaze is still,
+# and only a little when it moves fast, so real jumps aren't delayed.
 import math
 
 
-class _LowPass:
-    def __init__(self):
-        self.value: float | None = None
+def alpha(cutoff, dt):
+    tau = 1.0 / (2 * math.pi * cutoff)
+    return 1.0 / (1.0 + tau / dt)
 
-    def __call__(self, x: float, alpha: float) -> float:
+
+class LowPass:
+    def __init__(self):
+        self.value = None
+
+    def __call__(self, x, alpha):
         self.value = x if self.value is None else alpha * x + (1 - alpha) * self.value
         return self.value
 
 
-def _alpha(cutoff_hz: float, dt: float) -> float:
-    tau = 1.0 / (2 * math.pi * cutoff_hz)
-    return 1.0 / (1.0 + tau / dt)
-
-
 class OneEuroFilter:
-    def __init__(self, min_cutoff: float = 1.0, beta: float = 0.01, d_cutoff: float = 1.0):
-        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
-        self._x, self._dx = _LowPass(), _LowPass()
-        self._t: float | None = None
+    def __init__(self, minCut = 1.0, beta = 0.01, dCut = 1.0):
+        self.minCut = minCut
+        self.beta = beta
+        self.dCut = dCut
+        self.reset()
 
-    def reset(self) -> None:
-        self._x, self._dx, self._t = _LowPass(), _LowPass(), None
+    def reset(self):
+        self.x = LowPass()
+        self.dx = LowPass()
+        self.prevT = None
 
-    def __call__(self, t: float, x: float) -> float:
-        if self._t is None or t <= self._t:
-            self._t = t
-            self._dx.value = 0.0
-            return self._x(x, 1.0)
-        dt = t - self._t
-        self._t = t
-        prev = self._x.value
-        dx = self._dx((x - prev) / dt, _alpha(self.d_cutoff, dt))
-        cutoff = self.min_cutoff + self.beta * abs(dx)
-        return self._x(x, _alpha(cutoff, dt))
+    def __call__(self, t, x):
+        if self.prevT is None or t <= self.prevT:
+            self.prevT = t
+            self.dx.value = 0.0
+            return self.x(x, 1.0)
+
+        dt = t - self.prevT
+        self.prevT = t
+        speed = self.dx((x - self.x.value) / dt, alpha(self.dCut, dt))
+        cutoff = self.minCut + self.beta * abs(speed)
+        return self.x(x, alpha(cutoff, dt))
 
 
 class PointFilter:
-    """One-Euro filter for a 2D point (screen pixels)."""
+    def __init__(self, minCut = 0.8, beta = 0.004):
+        self.fx = OneEuroFilter(minCut, beta)
+        self.fy = OneEuroFilter(minCut, beta)
 
-    def __init__(self, min_cutoff: float = 0.8, beta: float = 0.004):
-        self.fx = OneEuroFilter(min_cutoff, beta)
-        self.fy = OneEuroFilter(min_cutoff, beta)
-
-    def reset(self) -> None:
+    def reset(self):
         self.fx.reset()
         self.fy.reset()
 
-    def __call__(self, t: float, x: float, y: float) -> tuple[float, float]:
+    def __call__(self, t, x, y):
         return self.fx(t, x), self.fy(t, y)

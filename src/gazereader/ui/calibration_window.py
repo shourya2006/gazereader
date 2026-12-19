@@ -1,14 +1,12 @@
-"""First-time setup: position check, then follow 9 dots, then show the result."""
-from __future__ import annotations
-
+# First-time setup: position check, 9 dots + 4 check dots, then the result.
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from ..calibration import CalibrationSession, GazeCalibration, nine_point_targets
-from ..features import FaceFeatures
+from ..calibration import CalibrationSession, checkPts, ninePts
+from ..paths import CALIBRATION_SAMPLES_PATH
 
 TEAL = QColor(14, 159, 142)
 NAVY = QColor(31, 42, 68)
@@ -25,135 +23,169 @@ class CalibrationWindow(QWidget):
     finished = Signal(object)   # GazeCalibration
     cancelled = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent = None):
         super().__init__(parent)
-        self.setWindowTitle("GazeReader setup")
-        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
-        self.setStyleSheet("background: white;")
-        self.state = "position"
-        self.preview: QImage | None = None
-        self.last: FaceFeatures | None = None
-        self.session: CalibrationSession | None = None
-        self.result: GazeCalibration | None = None
-        self.error_text = ""
-        self.targets: list[tuple[float, float]] = []
+        self.setWindowTitle('GazeReader setup')
+        # frameless + on top, sized to the screen: no separate macOS Space where focus gets lost
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+                            | Qt.WindowType.WindowStaysOnTopHint)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setStyleSheet('background: white;')
+        self.state = 'position'
+        self.preview = None
+        self.last = None
+        self.session = None
+        self.result = None
+        self.errMsg = ''
+        self.targets = []
+        self.nTrain = 0
         self.idx = 0
-        self.dot_t0 = 0.0
-        self._timer = QTimer(self, interval=16, timeout=self._tick)
+        self.t0 = 0.0
+        self.timer = QTimer(self, interval = 16, timeout = self.tick)
 
-    # ----- inputs -----
-    def set_preview(self, img: QImage) -> None:
+    def present(self, screen):
+        self.setGeometry(screen.geometry())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+
+    def setFrame(self, img):
         self.preview = img
-        if self.state == "position":
+        if self.state == 'position':
             self.update()
 
-    def on_features(self, f: FaceFeatures) -> None:
+    def onFeats(self, f):
         self.last = f
-        if self.state != "dots" or not f.gaze_valid:
+        if self.state != 'dots' or not f.valid:
             return
-        elapsed = time.monotonic() - self.dot_t0
+        elapsed = time.monotonic() - self.t0
         if SETTLE_S <= elapsed <= SETTLE_S + COLLECT_S + EXTRA_S:
             x, y = self.targets[self.idx]
             g = self.mapToGlobal(QPointF(x, y))
-            self.session.add(self.idx, (g.x(), g.y()), f.vector)
+            self.session.add(self.idx, (g.x(), g.y()), f.vector, validation = self.idx >= self.nTrain)
 
-    # ----- flow -----
-    def start_dots(self) -> None:
+    def begin(self):
         screen = self.screen().geometry()
         self.session = CalibrationSession(screen.width(), screen.height())
-        self.targets = nine_point_targets(self.width(), self.height())
-        self.idx, self.state = 0, "dots"
-        self.dot_t0 = time.monotonic()
-        self._timer.start()
+        train = ninePts(self.width(), self.height())
+        self.nTrain = len(train)
+        self.targets = train + checkPts(self.width(), self.height())
+        self.idx = 0
+        self.state = 'dots'
+        self.t0 = time.monotonic()
+        self.timer.start()
 
-    def _tick(self) -> None:
-        elapsed = time.monotonic() - self.dot_t0
-        n = len(self.session.samples.get(self.idx, []))
-        done = elapsed >= SETTLE_S + COLLECT_S and (n >= MIN_SAMPLES or elapsed >= SETTLE_S + COLLECT_S + EXTRA_S)
+    def tick(self):
+        elapsed = time.monotonic() - self.t0
+        cnt = len(self.session.samples.get(self.idx, []))
+        done = elapsed >= SETTLE_S + COLLECT_S and (cnt >= MIN_SAMPLES or elapsed >= SETTLE_S + COLLECT_S + EXTRA_S)
         if done:
             self.idx += 1
-            self.dot_t0 = time.monotonic()
+            self.t0 = time.monotonic()
             if self.idx >= len(self.targets):
-                self._timer.stop()
-                self._finish()
+                self.timer.stop()
+                self.finish()
         self.update()
 
-    def _finish(self) -> None:
+    def finish(self):
+        try:
+            self.session.saveRaw(CALIBRATION_SAMPLES_PATH)
+        except OSError:
+            pass
+
         try:
             self.result = self.session.fit()
-            self.error_text = ""
+            self.errMsg = ''
         except ValueError:
             self.result = None
-            self.error_text = "Not enough good samples. Check the lighting and that your face is visible."
-        self.state = "result"
+            self.errMsg = 'Not enough good samples. Check the lighting and that your face is visible.'
+        self.state = 'result'
         self.update()
 
-    def keyPressEvent(self, e) -> None:
+    def advance(self):
+        # Space, Return or a click: start the dots, or accept the result
+        if self.state == 'position' and self.last and self.last.face:
+            self.begin()
+        elif self.state == 'result' and self.result is not None:
+            self.finished.emit(self.result)
+
+    def mousePressEvent(self, e):
+        if self.state != 'dots':
+            self.advance()
+
+    def keyPressEvent(self, e):
         k = e.key()
         if k == Qt.Key.Key_Escape:
-            self._timer.stop()
+            self.timer.stop()
             self.cancelled.emit()
-        elif k == Qt.Key.Key_Space:
-            if self.state == "position" and self.last and self.last.face_present:
-                self.start_dots()
-            elif self.state == "result" and self.result is not None:
-                self.finished.emit(self.result)
-        elif k == Qt.Key.Key_R and self.state == "result":
-            self.state = "position"
+        elif k in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.advance()
+        elif k == Qt.Key.Key_R and self.state == 'result':
+            self.state = 'position'
             self.update()
 
-    # ----- drawing -----
-    def paintEvent(self, _e) -> None:
+    def paintEvent(self, e):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        getattr(self, f"_paint_{self.state}")(p)
+        if self.state == 'position':
+            self.drawPos(p)
+        elif self.state == 'dots':
+            self.drawDots(p)
+        else:
+            self.drawRes(p)
 
-    def _text(self, p: QPainter, y: float, text: str, size: int = 15, color: QColor = NAVY, bold=False):
+    def text(self, p, y, msg, size = 15, color = NAVY, bold = False):
         f = QFont()
         f.setPointSize(size)
         f.setBold(bold)
         p.setFont(f)
         p.setPen(color)
-        p.drawText(QRectF(0, y, self.width(), size * 2.2), Qt.AlignmentFlag.AlignHCenter, text)
+        p.drawText(QRectF(0, y, self.width(), size * 2.2), Qt.AlignmentFlag.AlignHCenter, msg)
 
-    def _paint_position(self, p: QPainter) -> None:
+    def drawPos(self, p):
         w, h = self.width(), self.height()
-        self._text(p, h * 0.08, "Let's get you set up", 26, NAVY, True)
-        self._text(p, h * 0.08 + 50, "Sit the way you normally read. Video stays on this Mac and is never saved.", 14, MUTED)
+        self.text(p, h * 0.08, "Let's get you set up", 26, NAVY, True)
+        self.text(p, h * 0.08 + 50, 'Sit the way you normally read. Video stays on this Mac and is never saved.', 14, MUTED)
+
         if self.preview is not None:
             img = self.preview
-            target = QRectF((w - img.width()) / 2, h * 0.22, img.width(), img.height())
-            p.drawImage(target, img)
+            box = QRectF((w - img.width()) / 2, h * 0.22, img.width(), img.height())
+            p.drawImage(box, img)
             p.setPen(QPen(TEAL, 3, Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(target.center(), img.width() * 0.17, img.height() * 0.36)
-            y = target.bottom() + 24
+            p.drawEllipse(box.center(), img.width() * 0.17, img.height() * 0.36)
+            y = box.bottom() + 24
         else:
-            self._text(p, h * 0.4, "Starting camera...", 16, MUTED)
+            self.text(p, h * 0.4, 'Starting camera...', 16, MUTED)
             y = h * 0.5
+
         f = self.last
         if f is None:
-            tip, color = "Waiting for the camera...", MUTED
-        elif not f.face_present:
+            tip, color = 'Waiting for the camera...', MUTED
+        elif not f.face:
             tip, color = "I can't see your face. Move into the oval.", AMBER
         elif f.brightness < 60:
             tip, color = "It's a bit dark. Try facing a window or a lamp.", AMBER
         else:
-            tip, color = "Looks good! Press Space, then follow each dot with your eyes.", TEAL
-        self._text(p, y, tip, 16, color, True)
-        self._text(p, y + 36, "Keep your head still during the dots. Esc to cancel.", 13, MUTED)
+            tip, color = 'Looks good! Press Space (or click), then follow each dot with your eyes.', TEAL
+        self.text(p, y, tip, 16, color, True)
+        self.text(p, y + 36, 'Keep your head still during the dots. Esc to cancel.', 13, MUTED)
 
-    def _paint_dots(self, p: QPainter) -> None:
+    def drawDots(self, p):
         if self.idx >= len(self.targets):
             return
-        for i, (x, y) in enumerate(self.targets):
+
+        for i in range(len(self.targets)):
             if i != self.idx:
+                x, y = self.targets[i]
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(201, 206, 214) if i > self.idx else QColor(232, 245, 243))
                 p.drawEllipse(QPointF(x, y), 4, 4)
+
         x, y = self.targets[self.idx]
-        elapsed = time.monotonic() - self.dot_t0
-        r = 22 - 14 * min(1.0, elapsed / SETTLE_S)            # shrinks to draw the eye in
+        elapsed = time.monotonic() - self.t0
+        r = 22 - 14 * min(1.0, elapsed / SETTLE_S)   # shrinks to draw the eye in
         p.setPen(QPen(AMBER, 3))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QPointF(x, y), r + 6, r + 6)
@@ -162,24 +194,29 @@ class CalibrationWindow(QWidget):
         p.drawEllipse(QPointF(x, y), r, r)
         p.setBrush(NAVY)
         p.drawEllipse(QPointF(x, y), 2.5, 2.5)
-        self._text(p, self.height() * 0.5 + 60, f"Look at the dot  ({self.idx + 1} of {len(self.targets)})", 13, MUTED)
 
-    def _paint_result(self, p: QPainter) -> None:
+        if self.idx < self.nTrain:
+            label = f'Look at the dot  ({self.idx + 1} of {self.nTrain})'
+        else:
+            label = f'Accuracy check  ({self.idx - self.nTrain + 1} of {len(self.targets) - self.nTrain})'
+        self.text(p, self.height() * 0.5 + 60, label, 13, MUTED)
+
+    def drawRes(self, p):
         h = self.height()
         if self.result is None:
-            self._text(p, h * 0.35, "Setup didn't work this time", 24, NAVY, True)
-            self._text(p, h * 0.35 + 50, self.error_text, 15, AMBER)
-            self._text(p, h * 0.35 + 90, "Press R to try again, or Esc to cancel.", 14, MUTED)
+            self.text(p, h * 0.35, "Setup didn't work this time", 24, NAVY, True)
+            self.text(p, h * 0.35 + 50, self.errMsg, 15, AMBER)
+            self.text(p, h * 0.35 + 90, 'Press R to try again, or Esc to cancel.', 14, MUTED)
             return
-        err = self.result.loo_error_px
+
+        err = self.result.err
         if err < 90:
-            verdict, color = "Great accuracy.", TEAL
+            verdict, color = 'Great accuracy.', TEAL
         elif err < 160:
-            verdict, color = "Good enough to read with.", TEAL
+            verdict, color = 'Good enough to read with.', TEAL
         else:
-            verdict, color = "Rough. Better light or sitting a bit closer usually helps.", AMBER
-        self._text(p, h * 0.32, "All set", 28, NAVY, True)
-        self._text(p, h * 0.32 + 56, f"Average error: about {err:.0f} pixels. {verdict}", 16, color, True)
-        self._text(p, h * 0.32 + 96,
-                   "GazeReader follows whole lines, so it copes with a few lines of error.", 14, MUTED)
-        self._text(p, h * 0.32 + 140, "Space to start reading  ·  R to redo  ·  Esc to cancel", 14, NAVY)
+            verdict, color = 'Rough. Better light or sitting a bit closer usually helps.', AMBER
+        self.text(p, h * 0.32, 'All set', 28, NAVY, True)
+        self.text(p, h * 0.32 + 56, f'Accuracy check: about {err:.0f} pixels off on average. {verdict}', 16, color, True)
+        self.text(p, h * 0.32 + 96, 'GazeReader follows whole lines, so it copes with a few lines of error.', 14, MUTED)
+        self.text(p, h * 0.32 + 140, 'Space or click to start reading  ·  R to redo  ·  Esc to cancel', 14, NAVY)

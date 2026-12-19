@@ -1,312 +1,338 @@
-"""Main reading window: wires gaze -> tracker -> controller -> viewer."""
-from __future__ import annotations
-
+# Main reading window: gaze -> tracker -> controller -> viewer.
+import math
+import sys
 import time
+import traceback
 from pathlib import Path
 
 import pymupdf
 from PySide6.QtCore import QPoint, QPointF, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QFileDialog, QLabel, QMainWindow, QMessageBox, QSizePolicy,
-                               QToolBar, QWidget)
+from PySide6.QtWidgets import QFileDialog, QLabel, QMainWindow, QMessageBox, QSizePolicy, QToolBar, QWidget
 
 from ..calibration import GazeCalibration
 from ..controller import Controller, Frame, Mode, Status
-from ..features import FaceFeatures
 from ..filters import PointFilter
 from ..paths import CALIBRATION_PATH, SESSIONS_DIR
-from ..pdf_layout import extract_lines
+from ..pdf_layout import getLines
 from ..recorder import Recorder
 from ..tracker import ReadingTracker
 from .calibration_window import CalibrationWindow
 from .viewer import PdfView
 
 STATUS_STYLE = {
-    Status.FOLLOWING: ("#0e9f8e", "#e8f5f3"),
-    Status.WAITING: ("#b7791f", "#fff6e8"),
-    Status.PAUSED: ("#6b7280", "#eef0f3"),
-    Status.NO_FACE: ("#c53030", "#fdecec"),
+    Status.FOLLOWING: ('#0e9f8e', '#e8f5f3'),
+    Status.WAITING: ('#b7791f', '#fff6e8'),
+    Status.PAUSED: ('#6b7280', '#eef0f3'),
+    Status.NO_FACE: ('#c53030', '#fdecec'),
+    Status.NOT_SET_UP: ('#c53030', '#fdecec'),
 }
 SCROLL_SETTLE_S = 0.6
 PAGE_SETTLE_S = 0.7
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, source: str = "camera", camera_worker=None, record: bool = False,
-                 force_calibration: bool = False):
+    def __init__(self, source = 'camera', worker = None, record = False, recal = False):
         super().__init__()
-        self.setWindowTitle("GazeReader")
+        self.setWindowTitle('GazeReader')
         self.resize(1200, 900)
-        self.source = source                     # "camera" | "mouse"
-        self.worker = camera_worker
-        self.calibration = None if force_calibration else GazeCalibration.load(CALIBRATION_PATH)
-        self.calib_window: CalibrationWindow | None = None
+        self.source = source   # 'camera' | 'mouse'
+        self.worker = worker
+        self.calibration = None if recal else GazeCalibration.load(CALIBRATION_PATH)
+        self.calWin = None
         self.filter = PointFilter()
         self.tracker = ReadingTracker()
         self.controller = Controller()
         self.mode = Mode.SCROLL
-        self.highlight_on = True
-        self.doc_path: Path | None = None
+        self.hl = True
+        self.docPath = None
         self.recorder = Recorder(SESSIONS_DIR) if record else None
-        self._undo_y: float | None = None
-        self._last_status: Status | None = None
+        self.undoY = None
+        self.st = None
+        self.blockT = 0.0   # swallow keys right after setup closes
+        self.errT = -1e9
 
         self.view = PdfView()
         self.setCentralWidget(self.view)
-        self.view.layout_changed.connect(self._on_layout_changed)
-        self.view.verticalScrollBar().valueChanged.connect(self._on_user_scroll)
-        self._build_toolbar()
-        self._build_shortcuts()
+        self.view.relaid.connect(self.onRelaid)
+        self.view.verticalScrollBar().valueChanged.connect(self.onScroll)
+        self.mkBar()
+        self.mkKeys()
+
         self.toast = QLabel(self)
-        self.toast.setStyleSheet("background: rgba(31,42,68,0.92); color: white; padding: 8px 16px;"
-                                 "border-radius: 10px; font-size: 13px;")
+        self.toast.setStyleSheet('background: rgba(31,42,68,0.92); color: white; padding: 8px 16px;'
+                                 'border-radius: 10px; font-size: 13px;')
         self.toast.hide()
-        self._toast_timer = QTimer(self, singleShot=True, timeout=self.toast.hide)
+        self.toastT = QTimer(self, singleShot = True, timeout = self.toast.hide)
 
-        if source == "camera" and camera_worker is not None:
-            camera_worker.features_ready.connect(self.on_features)
-            camera_worker.failed.connect(self._on_camera_failed)
-            camera_worker.start()
+        if source == 'camera' and worker is not None:
+            worker.featsReady.connect(self.onFeats)
+            worker.failed.connect(self.camFail)
+            worker.start()
             if self.calibration is None:
-                QTimer.singleShot(400, self.start_calibration)
+                QTimer.singleShot(400, self.calibrate)
         else:
-            self._mouse_timer = QTimer(self, interval=33, timeout=self._on_mouse_tick)
-            self._mouse_timer.start()
-            QTimer.singleShot(500, lambda: self.show_toast("Mouse demo: the pointer stands in for your eyes"))
+            self.mouseT = QTimer(self, interval = 33, timeout = self.onMouse)
+            self.mouseT.start()
+            QTimer.singleShot(500, lambda: self.say('Mouse demo: the pointer stands in for your eyes'))
 
-    # ----- UI construction -----
-    def _build_toolbar(self) -> None:
-        tb = QToolBar("Main", self)
+    def mkBar(self):
+        tb = QToolBar('Main', self)
         tb.setMovable(False)
         self.addToolBar(tb)
-        tb.addAction(QAction("Open…", self, triggered=self.open_dialog))
+        tb.addAction(QAction('Open…', self, triggered = self.openDlg))
         tb.addSeparator()
+
         group = QActionGroup(self)
         group.setExclusive(True)
-        self.mode_actions = {}
-        for mode, label in ((Mode.SCROLL, "Scroll"), (Mode.PAGE, "Page"), (Mode.PAUSED, "Paused")):
-            a = QAction(label, self, checkable=True)
-            a.triggered.connect(lambda _=False, m=mode: self.set_mode(m))
+        self.modeActs = {}
+        for mode, label in ((Mode.SCROLL, 'Scroll'), (Mode.PAGE, 'Page'), (Mode.PAUSED, 'Paused')):
+            a = QAction(label, self, checkable = True)
+            a.triggered.connect(lambda _ = False, m = mode: self.setMode(m))
             group.addAction(a)
             tb.addAction(a)
-            self.mode_actions[mode] = a
-        self.mode_actions[Mode.SCROLL].setChecked(True)
+            self.modeActs[mode] = a
+        self.modeActs[Mode.SCROLL].setChecked(True)
         tb.addSeparator()
-        if self.source == "camera":
-            tb.addAction(QAction("Calibrate", self, triggered=self.start_calibration))
-        self.highlight_action = QAction("Highlight line", self, checkable=True, checked=True,
-                                        triggered=self._toggle_highlight)
-        tb.addAction(self.highlight_action)
-        self.debug_action = QAction("Debug", self, checkable=True, triggered=self._toggle_debug)
-        tb.addAction(self.debug_action)
+
+        if self.source == 'camera':
+            tb.addAction(QAction('Calibrate', self, triggered = self.calibrate))
+        self.hlAct = QAction('Highlight line', self, checkable = True, checked = True,
+                                       triggered = self.toggleHl)
+        tb.addAction(self.hlAct)
+        self.dbgAct = QAction('Debug', self, checkable = True, triggered = self.toggleDbg)
+        tb.addAction(self.dbgAct)
+
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         tb.addWidget(spacer)
-        self.status_label = QLabel()
-        tb.addWidget(self.status_label)
-        self._set_status(Status.WAITING)
+        self.stLbl = QLabel()
+        tb.addWidget(self.stLbl)
+        self.setSt(Status.WAITING)
 
-    def _build_shortcuts(self) -> None:
+    def mkKeys(self):
         def sc(keys, fn):
-            QShortcut(QKeySequence(keys), self, activated=fn)
-        sc(Qt.Key.Key_Space, lambda: self.set_mode(Mode.PAUSED if self.mode is not Mode.PAUSED else Mode.SCROLL))
-        sc(Qt.Key.Key_D, lambda: self.debug_action.trigger())
-        sc(Qt.Key.Key_H, lambda: self.highlight_action.trigger())
+            QShortcut(QKeySequence(keys), self, activated = fn)
+
+        sc(Qt.Key.Key_Space, self.pause)
+        sc(Qt.Key.Key_D, lambda: self.dbgAct.trigger())
+        sc(Qt.Key.Key_H, lambda: self.hlAct.trigger())
         sc(Qt.Key.Key_U, self.undo)
-        sc(Qt.Key.Key_Right, self._manual_next)
-        sc(Qt.Key.Key_PageDown, self._manual_next)
-        sc(Qt.Key.Key_Left, self._manual_prev)
-        sc(Qt.Key.Key_PageUp, self._manual_prev)
-        sc(QKeySequence.StandardKey.Open, self.open_dialog)
-        if self.source == "camera":
-            sc(Qt.Key.Key_C, self.start_calibration)
+        sc(Qt.Key.Key_Right, self.goNext)
+        sc(Qt.Key.Key_PageDown, self.goNext)
+        sc(Qt.Key.Key_Left, self.goPrev)
+        sc(Qt.Key.Key_PageUp, self.goPrev)
+        sc(QKeySequence.StandardKey.Open, self.openDlg)
+        if self.source == 'camera':
+            sc(Qt.Key.Key_C, self.calibrate)
 
-    # ----- documents -----
-    def open_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open PDF", str(Path.home()), "PDF files (*.pdf)")
+    def openDlg(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Open PDF', str(Path.home()), 'PDF files (*.pdf)')
         if path:
-            self.open_pdf(Path(path))
+            self.openPdf(Path(path))
 
-    def open_pdf(self, path: Path) -> None:
-        self._save_position()
+    def openPdf(self, path):
+        self.savePos()
         doc = pymupdf.open(path)
-        self.doc_path = path
-        self.setWindowTitle(f"GazeReader · {path.name}")
+        self.docPath = path
+        self.setWindowTitle(f'GazeReader · {path.name}')
         self.tracker.reset()
-        self.view.set_document(doc, extract_lines(doc))
-        if not self.view.layout_lines:
-            self.show_toast("This PDF has no selectable text (scanned?). Following needs real text.", 5000)
-        frac = QSettings().value(f"position/{path}", 0.0, type=float)
+        self.view.setDoc(doc, getLines(doc))
+        if not self.view.lines:
+            self.say('This PDF has no selectable text (scanned?). Following needs real text.', 5000)
+        frac = QSettings().value(f'position/{path}', 0.0, type = float)
         QTimer.singleShot(0, lambda: self.view.verticalScrollBar().setValue(int(frac * self.view.pages.height())))
 
-    def _save_position(self) -> None:
-        if self.doc_path and self.view.pages.height() > 0:
-            QSettings().setValue(f"position/{self.doc_path}", self.view.scroll_y / self.view.pages.height())
+    def savePos(self):
+        if self.docPath and self.view.pages.height() > 0:
+            QSettings().setValue(f'position/{self.docPath}', self.view.sy / self.view.pages.height())
 
-    # ----- modes & toggles -----
-    def set_mode(self, mode: Mode) -> None:
+    def setMode(self, mode):
         self.mode = mode
-        self.mode_actions[mode].setChecked(True)
-        self.view.set_mode(mode)
+        self.modeActs[mode].setChecked(True)
+        self.view.setMode(mode)
         if self.worker is not None and mode is Mode.PAUSED:
-            self.show_toast("Paused: your eyes are ignored. Space to resume.")
+            self.say('Paused: your eyes are ignored. Space to resume.')
 
-    def _toggle_highlight(self, on: bool) -> None:
-        self.highlight_on = on
+    def pause(self):
+        # the Space that closes setup must not also pause the reader
+        if time.monotonic() < self.blockT:
+            return
+        self.setMode(Mode.PAUSED if self.mode is not Mode.PAUSED else Mode.SCROLL)
 
-    def _toggle_debug(self, on: bool) -> None:
-        self.view.pages.show_debug = on
+    def toggleHl(self, on):
+        self.hl = on
+
+    def toggleDbg(self, on):
+        self.view.pages.debug = on
         self.view.pages.update()
 
-    def show_toast(self, text: str, ms: int = 2200) -> None:
-        self.toast.setText(text)
+    def say(self, msg, ms = 2200):
+        self.toast.setText(msg)
         self.toast.adjustSize()
         self.toast.move((self.width() - self.toast.width()) // 2, self.height() - self.toast.height() - 40)
         self.toast.raise_()
         self.toast.show()
-        self._toast_timer.start(ms)
+        self.toastT.start(ms)
 
-    def _set_status(self, s: Status) -> None:
-        if s is self._last_status:
+    def setSt(self, s):
+        if s is self.st:
             return
-        self._last_status = s
+        self.st = s
         fg, bg = STATUS_STYLE[s]
-        self.status_label.setText(f"● {s.value}")
-        self.status_label.setStyleSheet(f"color: {fg}; background: {bg}; border-radius: 11px;"
-                                        "padding: 3px 12px; font-weight: 600;")
+        self.stLbl.setText(f'● {s.value}')
+        self.stLbl.setStyleSheet(f'color: {fg}; background: {bg}; border-radius: 11px;'
+                                       'padding: 3px 12px; font-weight: 600;')
 
-    # ----- manual navigation -----
-    def _manual_next(self) -> None:
-        self.view.next_page()
-        self.controller.notify_manual_action(time.monotonic())
+    def goNext(self):
+        self.view.nextPg()
+        self.controller.manual(time.monotonic())
 
-    def _manual_prev(self) -> None:
-        self.view.prev_page()
-        self.controller.notify_manual_action(time.monotonic())
+    def goPrev(self):
+        self.view.prevPg()
+        self.controller.manual(time.monotonic())
 
-    def undo(self) -> None:
-        if self._undo_y is not None:
-            self.view.animate_to(self._undo_y)
-            self.tracker.suppress(time.monotonic() + SCROLL_SETTLE_S)
-            self.controller.notify_manual_action(time.monotonic() + 1.5)
-            self._undo_y = None
-            self.show_toast("Undone")
-
-    def _on_user_scroll(self, _value: int) -> None:
-        if not self.view.auto_scrolling:
-            self.controller.notify_manual_action(time.monotonic())
-
-    def _on_layout_changed(self) -> None:
-        self.tracker.set_lines(self.view.layout_lines)
-        if self.recorder:
-            self.recorder.layout(self.view.layout_lines, self.view.viewport().height())
-
-    # ----- calibration -----
-    def start_calibration(self) -> None:
-        if self.worker is None or self.calib_window is not None:
+    def undo(self):
+        if self.undoY is None:
             return
-        self.calib_window = CalibrationWindow()
-        self.calib_window.finished.connect(self._calibration_done)
-        self.calib_window.cancelled.connect(self._calibration_closed)
-        self.worker.preview_ready.connect(self.calib_window.set_preview)
-        self.worker.preview_enabled = True
-        self.calib_window.showFullScreen()
-        self.calib_window.activateWindow()
+        self.view.goTo(self.undoY)
+        self.tracker.suppress(time.monotonic() + SCROLL_SETTLE_S)
+        self.controller.manual(time.monotonic() + 1.5)
+        self.undoY = None
+        self.say('Undone')
 
-    def _calibration_done(self, cal: GazeCalibration) -> None:
+    def onScroll(self, value):
+        if not self.view.auto:
+            self.controller.manual(time.monotonic())
+
+    def onRelaid(self):
+        self.tracker.setLines(self.view.lines)
+        if self.recorder:
+            self.recorder.layout(self.view.lines, self.view.viewport().height())
+
+    def calibrate(self):
+        if self.worker is None or self.calWin is not None:
+            return
+        self.calWin = CalibrationWindow()
+        self.calWin.finished.connect(self.calDone)
+        self.calWin.cancelled.connect(self.calCancel)
+        self.worker.frameReady.connect(self.calWin.setFrame)
+        self.worker.showFrame = True
+        self.calWin.present(self.screen())
+
+    def calDone(self, cal):
         cal.save(CALIBRATION_PATH)
         self.calibration = cal
         self.filter.reset()
         self.tracker.reset()
-        self._calibration_closed()
-        self.show_toast(f"Calibrated · average error about {cal.loo_error_px:.0f} px")
+        self.calClosed()
+        self.say(f'Calibrated · accuracy check about {cal.err:.0f} px')
 
-    def _calibration_closed(self) -> None:
+    def calCancel(self):
+        self.calClosed()
+        if self.calibration is None:
+            self.say('Setup cancelled · press C to set up and start following', 4000)
+
+    def calClosed(self):
         if self.worker is not None:
-            self.worker.preview_enabled = False
+            self.worker.showFrame = False
             try:
-                self.worker.preview_ready.disconnect(self.calib_window.set_preview)
+                self.worker.frameReady.disconnect(self.calWin.setFrame)
             except (RuntimeError, TypeError):
                 pass
-        if self.calib_window is not None:
-            self.calib_window.close()
-            self.calib_window.deleteLater()
-            self.calib_window = None
+        if self.calWin is not None:
+            self.calWin.close()
+            self.calWin.deleteLater()
+            self.calWin = None
+        self.blockT = time.monotonic() + 1.0
+        if self.mode is Mode.PAUSED:
+            self.setMode(Mode.SCROLL)
         self.raise_()
         self.activateWindow()
 
-    def _on_camera_failed(self, message: str) -> None:
-        QMessageBox.warning(self, "Camera unavailable", message)
+    def camFail(self, msg):
+        QMessageBox.warning(self, 'Camera unavailable', msg)
 
-    # ----- the gaze pipeline -----
-    def on_features(self, f: FaceFeatures) -> None:
-        if self.calib_window is not None:
-            self.calib_window.on_features(f)
+    def onFeats(self, f):
+        if self.calWin is not None:
+            self.calWin.onFeats(f)
             return
         if self.calibration is None:
+            self.setSt(Status.NOT_SET_UP)
             return
-        screen_pt = None
-        if f.gaze_valid:
-            x, y = self.calibration.predict(f.vector)
-            screen_pt = self.filter(f.t, x, y)
-        self.process(f.t, f.face_present, screen_pt, f)
 
-    def _on_mouse_tick(self) -> None:
+        try:
+            sp = None
+            if f.valid:
+                x, y = self.calibration.predict(f.vector)
+                if math.isfinite(x) and math.isfinite(y):
+                    # keep wild predictions bounded (they just mean "looking off screen")
+                    w, h = self.calibration.sw, self.calibration.sh
+                    x = min(max(x, -0.5 * w), 1.5 * w)
+                    y = min(max(y, -0.5 * h), 1.5 * h)
+                    sp = self.filter(f.t, x, y)
+            self.process(f.t, f.face, sp, f)
+        except Exception:
+            # never freeze silently: report (at most every 5 s) and keep going
+            if f.t - self.errT > 5:
+                self.errT = f.t
+                traceback.print_exc(file = sys.stderr)
+
+    def onMouse(self):
         pos = QCursor.pos()
         self.process(time.monotonic(), True, (float(pos.x()), float(pos.y())))
 
-    def process(self, t: float, face: bool, screen_pt: tuple[float, float] | None,
-                features: FaceFeatures | None = None) -> None:
+    def process(self, t, face, sp, features = None):
         vp = self.view.viewport()
-        layout_pt = None
-        if screen_pt is not None:
-            local = vp.mapFromGlobal(QPoint(int(screen_pt[0]), int(screen_pt[1])))
+        lp = None
+        if sp is not None:
+            local = vp.mapFromGlobal(QPoint(int(sp[0]), int(sp[1])))
             if vp.rect().adjusted(-60, -60, 60, 60).contains(local):   # looking at the page area
-                layout_pt = (local.x() + self.view.horizontalScrollBar().value(), local.y() + self.view.scroll_y)
+                lp = (local.x() + self.view.horizontalScrollBar().value(), local.y() + self.view.sy)
 
-        out = self.tracker.update(t, layout_pt)
-        lines = self.view.layout_lines
-        ln = lines[out.line_id] if out.line_id is not None and out.line_id < len(lines) else None
+        out = self.tracker.update(t, lp)
+        lines = self.view.lines
+        ln = lines[out.lineId] if out.lineId is not None and out.lineId < len(lines) else None
         nxt = lines[ln.id + 1] if ln is not None and ln.id + 1 < len(lines) else None
-        frame = Frame(t, face, out, (ln.cy - self.view.scroll_y) if ln else None,
-                      ln.page if ln else None, bool(ln and ln.last_on_page),
-                      self.view.shown_page(), vp.height(), self.mode,
-                      (nxt.cy - self.view.scroll_y) if nxt else None)
+        frame = Frame(t, face, out,
+                      ln.cy - self.view.sy if ln else None,
+                      ln.page if ln else None,
+                      bool(ln and ln.last),
+                      self.view.shown(), vp.height(), self.mode,
+                      nxt.cy - self.view.sy if nxt else None)
         status, actions = self.controller.update(frame)
 
         for a in actions:
-            self._undo_y = self.view.scroll_y
-            if a.kind == "scroll_by":
-                self.view.smooth_scroll_by(a.amount)
+            self.undoY = self.view.sy
+            if a.kind == 'scrollBy':
+                self.view.scrollBy(a.amt)
                 self.tracker.suppress(t + SCROLL_SETTLE_S)
-            elif a.kind == "next_page":
-                self.view.next_page()
+            elif a.kind == 'nextPg':
+                self.view.nextPg()
                 self.tracker.suppress(t + PAGE_SETTLE_S)
-                self.show_toast("Page turned · press U to undo")
+                self.say('Page turned · press U to undo')
 
-        self._set_status(status)
+        self.setSt(status)
         pages = self.view.pages
-        pages.highlight = ln if (self.highlight_on and self.mode is not Mode.PAUSED) else None
-        if pages.show_debug:
-            pages.gaze = QPointF(*layout_pt) if layout_pt else None
+        pages.highlight = ln if self.hl and self.mode is not Mode.PAUSED else None
+        if pages.debug:
+            pages.gaze = QPointF(*lp) if lp else None
         pages.update()
 
         if self.recorder:
-            self.recorder.sample(
-                t=t, face=face, mode=self.mode.value, scroll=self.view.scroll_y,
-                shown_page=frame.shown_page,
-                feat=features.vector.tolist() if features is not None and features.vector is not None else None,
-                screen=list(screen_pt) if screen_pt else None,
-                layout=list(layout_pt) if layout_pt else None,
-                line=out.line_id, status=status.value, actions=[a.kind for a in actions])
+            feat = features.vector.tolist() if features is not None and features.vector is not None else None
+            self.recorder.sample(t = t, face = face, mode = self.mode.value, scroll = self.view.sy,
+                                 shown = frame.shown, feat = feat,
+                                 screen = list(sp) if sp else None,
+                                 layout = list(lp) if lp else None,
+                                 line = out.lineId, status = status.value, actions = [a.kind for a in actions])
 
-    # ----- shutdown -----
-    def closeEvent(self, e) -> None:
-        self._save_position()
+    def closeEvent(self, e):
+        self.savePos()
         if self.worker is not None:
             self.worker.stop()
         if self.recorder:
             self.recorder.close()
-        if self.calib_window is not None:
-            self.calib_window.close()
+        if self.calWin is not None:
+            self.calWin.close()
         super().closeEvent(e)
