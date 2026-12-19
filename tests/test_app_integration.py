@@ -69,8 +69,19 @@ def testReadScroll(window, app):
     assert win.view.sy > 100
     assert win.tracker.lineId is not None and win.tracker.lineId >= p2 + 5
     ln = win.view.lines[win.tracker.lineId]
-    assert ln.cy - win.view.sy < 0.75 * win.view.viewport().height()
+    y = ln.cy - win.view.sy
+    assert 0.2 * win.view.viewport().height() <= y <= 0.75 * win.view.viewport().height()   # kept near the middle
     assert win.recorder.path.exists()
+
+
+def testTopOfDocDoesNotFight(window, app):
+    # the title sits near the top edge, but the page can't scroll up any further:
+    # no scroll, no undo point, and tracking isn't paused over and over
+    win = window
+    readOn(win, app, 0, 1)
+    assert win.view.sy == 0
+    assert win.undoY is None
+    assert win.tracker.until < 0
 
 
 def testPausedApp(window, app):

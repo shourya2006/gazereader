@@ -26,18 +26,28 @@ def testStart():
 def testScroll():
     c = Controller()
     t = settle(c)
-    _, actions = c.update(frame(t, lineY = 700))
+    _, actions = c.update(frame(t, lineY = 800))
     assert [a.kind for a in actions] == ['scrollBy']
-    assert abs(actions[0].amt - (700 - 330)) < 1e-6
-    _, again = c.update(frame(t + 0.1, lineY = 700))   # cooldown
+    assert abs(actions[0].amt - (800 - 500)) < 1e-6   # back to the middle
+    _, again = c.update(frame(t + 0.1, lineY = 800))   # cooldown
     assert again == []
+
+
+def testTooHigh():
+    # went back up to re-read: line near the top edge gets centred too
+    c = Controller()
+    t = settle(c)
+    _, actions = c.update(frame(t, lineY = 100))
+    assert [a.kind for a in actions] == ['scrollBy']
+    assert abs(actions[0].amt - (100 - 500)) < 1e-6
 
 
 def testNoScroll():
     c = Controller()
     t = settle(c)
-    _, actions = c.update(frame(t, lineY = 500))
-    assert actions == []
+    for i, y in enumerate((250, 500, 700)):   # anywhere in the middle band is fine
+        _, actions = c.update(frame(t + i, lineY = y))
+        assert actions == []
 
 
 def testLostFace():
@@ -91,7 +101,7 @@ def testHiddenNext():
     t = settle(c)
     _, actions = c.update(frame(t, lineId = 19, prog = 0.8, lineY = 450.0, last = True, h = 770.0, nextY = 1000.0))
     assert [a.kind for a in actions] == ['scrollBy']
-    assert abs(actions[0].amt - (1000 - 0.33 * 770)) < 1e-6
+    assert abs(actions[0].amt - (1000 - 0.5 * 770)) < 1e-6
 
 
 def testNoJump():

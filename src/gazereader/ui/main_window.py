@@ -303,11 +303,15 @@ class MainWindow(QMainWindow):
         status, actions = self.controller.update(frame)
 
         for a in actions:
-            self.undoY = self.view.sy
             if a.kind == 'scrollBy':
-                self.view.scrollBy(a.amt)
+                dy = self.view.room(a.amt)
+                if abs(dy) < 8:   # already at the top/bottom of the doc: nothing to move
+                    continue
+                self.undoY = self.view.sy
+                self.view.scrollBy(dy)
                 self.tracker.suppress(t + SCROLL_SETTLE_S)
             elif a.kind == 'nextPg':
+                self.undoY = self.view.sy
                 self.view.nextPg()
                 self.tracker.suppress(t + PAGE_SETTLE_S)
                 self.say('Page turned · press U to undo')

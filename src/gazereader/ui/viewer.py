@@ -179,6 +179,12 @@ class PdfView(QScrollArea):
         self.auto = True
         self.anim.start()
 
+    def room(self, dy):
+        # how far the page can actually move by dy (0 at the top/bottom)
+        sb = self.verticalScrollBar()
+        y = max(sb.minimum(), min(sb.maximum(), int(self.sy + dy)))
+        return y - self.sy
+
     def scrollBy(self, dy):
         self.goTo(self.sy + dy, ms = 500)
 

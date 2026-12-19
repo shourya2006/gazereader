@@ -29,15 +29,16 @@ class Action:
 
 class ControllerParams:
     def __init__(self):
-        self.trigger = 0.62     # scroll once the reading line passes 62% of the view
-        self.target = 0.33      # ...and bring it back up to 33%
-        self.cooldown = 0.9          # min time between automatic actions
+        self.low = 0.75       # line below 75% of the view -> too low
+        self.high = 0.2       # line above 20% of the view -> too high
+        self.target = 0.5     # either way, bring it back to the middle
+        self.cooldown = 0.9   # min time between automatic actions
         self.lostS = 0.5
         self.waitS = 0.8
-        self.resumeS = 0.8            # reading this long after an interruption -> following
-        self.turnAt = 0.65  # on the last line, this far along...
+        self.resumeS = 0.8    # reading this long after an interruption -> following
+        self.turnAt = 0.65    # on the last line, this far along...
         self.turnS = 0.5      # ...for this long -> next page
-        self.hiddenAt = 0.92    # next line counts as hidden below this fraction of the view
+        self.hiddenAt = 0.92  # next line counts as hidden below this fraction of the view
         self.endAt = 0.6
 
 
@@ -111,7 +112,8 @@ class Controller:
 
         res = []
         if f.mode is Mode.SCROLL and f.lineY is not None:
-            if f.lineY > p.trigger * f.vh:
+            # line drifted to an edge (reading down, or going back up to re-read): centre it
+            if f.lineY > p.low * f.vh or f.lineY < p.high * f.vh:
                 res.append(Action('scrollBy', f.lineY - p.target * f.vh))
             elif f.nextY is not None and f.nextY > p.hiddenAt * f.vh \
                     and f.tracker.prog >= p.endAt:
