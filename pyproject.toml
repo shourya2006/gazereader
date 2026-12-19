@@ -1,0 +1,28 @@
+[project]
+name = "gazereader"
+version = "0.1.0"
+description = "Read PDFs hands-free: webcam eye tracking that scrolls and turns pages as you read."
+authors = [
+    { name = "Shourya Bafna", email = "shourya.bafna2019@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mediapipe>=1.5.0",
+    "numpy>=2.5.5",
+    "opencv-python>=5.1.0.95",
+    "pymupdf>=2.3",
+    "pyside6>=6.12.1",
+]
+
+[project.scripts]
+gazereader = "gazereader:main"
+gazereader-replay = "gazereader.recorder:replay_main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
