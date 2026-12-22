@@ -66,7 +66,7 @@ def testLostFace():
 def testLookAway():
     c = Controller()
     t = settle(c)
-    for i in range(20):
+    for i in range(30):   # 1.5 s of not reading (wait kicks in after 1 s)
         status, _ = c.update(frame(t + i * 0.05, reading = False))
     assert status is Status.WAITING
 
@@ -109,3 +109,64 @@ def testNoJump():
     t = settle(c)
     _, actions = c.update(frame(t, lineId = 19, prog = 0.2, lineY = 450.0, last = True, h = 770.0, nextY = 1000.0))
     assert actions == []
+
+
+def testDwellNext():
+    from gazereader.controller import Dwell
+    d = Dwell(holdS = 0.9)
+    fired = []
+    for i in range(40):   # 1.3 s looking at the bottom-right corner
+        _, _, f = d.update(i / 30, (980, 760), 1000, 800)
+        if f:
+            fired.append(f)
+    assert fired == ['next']   # once, not repeatedly
+
+
+def testDwellGlance():
+    from gazereader.controller import Dwell
+    d = Dwell(holdS = 0.9)
+    fired = []
+    for i in range(60):   # reading, with a 0.4 s glance at the corner in the middle
+        pt = (980, 760) if 20 <= i < 32 else (500, 400)
+        _, _, f = d.update(i / 30, pt, 1000, 800)
+        if f:
+            fired.append(f)
+    assert fired == []
+
+
+def testDwellRearm():
+    from gazereader.controller import Dwell
+    d = Dwell(holdS = 0.5)
+    fired = []
+    pts = [(990, 20)] * 30 + [(500, 400)] * 10 + [(990, 20)] * 30   # look away 0.33 s, then hold again
+    for i in range(len(pts)):
+        _, _, f = d.update(i / 30, pts[i], 1000, 800)
+        if f:
+            fired.append(f)
+    assert fired == ['prev', 'prev']
+
+
+def testDwellPast():
+    # looking down at the keyboard / up at the menu bar is past the window, not a corner
+    from gazereader.controller import Dwell
+    d = Dwell()
+    fired = []
+    for i in range(90):
+        pt = (1150, 1000) if i < 45 else (1150, -150)
+        _, _, f = d.update(i / 30, pt, 1000, 800)
+        if f:
+            fired.append(f)
+    assert fired == []
+
+
+def testDwellFlicker():
+    # a real hold with gaze noise: a frame or two outside the corner doesn't reset it
+    from gazereader.controller import Dwell
+    d = Dwell()
+    fired = []
+    for i in range(45):
+        pt = (700, 500) if i % 10 == 5 else (970, 770)
+        _, _, f = d.update(i / 30, pt, 1000, 800)
+        if f:
+            fired.append(f)
+    assert fired == ['next']

@@ -17,6 +17,7 @@ dependencies = [
 [project.scripts]
 gazereader = "gazereader:main"
 gazereader-replay = "gazereader.recorder:main"
+gazereader-video = "gazereader.video:main"
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

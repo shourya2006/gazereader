@@ -73,3 +73,37 @@ def testNotSetUp(monkeypatch):
     app.processEvents()
     assert win.st is Status.NOT_SET_UP
     win.close()
+
+
+def testCloseLate(tmp_path, monkeypatch):
+    # frames that arrive while/after the window closes must not crash on the closed recording
+    import gazereader.ui.main_window as mw
+    from gazereader.calibration import CalibrationSession, ninePts
+
+    class FakeWorker(QObject):
+        featsReady = Signal(object)
+        frameReady = Signal(QImage)
+        failed = Signal(str)
+        showFrame = False
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    sess = CalibrationSession(1512, 982)
+    for i, (x, y) in enumerate(ninePts(1512, 982)):
+        for _ in range(10):
+            sess.add(i, (x, y), np.array([(x - 756) / 3000, (y - 491) / 4000, 0.02, 0.3, 0, 0, 0.2, 0.3]))
+    cal = sess.fit()
+    monkeypatch.setattr(mw.GazeCalibration, 'load', staticmethod(lambda p: cal))
+    monkeypatch.setattr(mw, 'SESSIONS_DIR', tmp_path / 'sessions')
+    w = FakeWorker()
+    win = mw.MainWindow(source = 'camera', worker = w, record = True)
+    w.featsReady.emit(feats())
+    rec = win.recorder
+    win.close()
+    w.featsReady.emit(feats())   # late frame after close
+    win.onFeats(feats())         # or one already queued
+    assert rec.f.closed

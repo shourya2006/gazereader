@@ -87,7 +87,7 @@ def stillHead(W = 1512, H = 982, seed = 0):
             eye = np.array([u, v]) + rng.normal(0, [0.012, 0.010])
             hd = head + rng.normal(0, 1e-5, 5)
             openness = 0.30 - 0.05 * (y - H / 2) / H + rng.normal(0, 0.006)
-            sess.add(tid, (x, y), np.concatenate([eye, hd, [openness]]), validation = isCheck)
+            sess.add(tid, (x, y), np.concatenate([eye, hd, [openness]]), check = isCheck)
     return sess, head
 
 

@@ -74,7 +74,7 @@ def testReadScroll(window, app):
     assert win.recorder.path.exists()
 
 
-def testTopOfDocDoesNotFight(window, app):
+def testDocTop(window, app):
     # the title sits near the top edge, but the page can't scroll up any further:
     # no scroll, no undo point, and tracking isn't paused over and over
     win = window
@@ -110,3 +110,48 @@ def testReplay(window, app):
     win.recorder.close()
     cnt = replay(win.recorder.path)
     assert cnt['samples'] > 500 and cnt['sweep'] >= 10 and cnt['scrollBy'] >= 1
+
+
+def holdCorner(win, app, corner, seconds, t0 = 0.0):
+    vp = win.view.viewport()
+    x = vp.width() - 20
+    y = vp.height() - 20 if corner == 'next' else 20
+    t = t0
+    for _ in range(int(seconds * 30)):
+        g = vp.mapToGlobal(QPoint(x, y))
+        win.process(t, True, (float(g.x()), float(g.y())))
+        app.processEvents()
+        t += 1 / 30
+    deadline = time.monotonic() + 1.0
+    while win.view.auto and time.monotonic() < deadline:
+        time.sleep(0.02)
+        app.processEvents()
+    return t
+
+
+def testCornerNext(window, app):
+    win = window
+    before = win.view.shown()
+    holdCorner(win, app, 'next', 1.3)
+    assert win.view.shown() == before + 1
+    first = next(l.id for l in win.view.lines if l.page == before + 1)
+    assert win.tracker.lineId == first   # reading carries on from the top of the new page
+
+
+def testCornerPrev(window, app):
+    win = window
+    t = holdCorner(win, app, 'next', 1.3)
+    t = holdCorner(win, app, 'prev', 0.3, t)   # leave the bottom corner first
+    holdCorner(win, app, 'prev', 1.3, t)
+    assert win.view.shown() == 0
+
+
+def testVideo(window, app, tmp_path):
+    # a new recording knows the PDF and page boxes, so the replay shows the real page
+    from gazereader.video import render
+    win = window
+    readOn(win, app, 0, 6)
+    win.recorder.close()
+    res = render(win.recorder.path, tmp_path / 'replay.mp4')
+    assert res['frames'] > 100 and res['realPdf']
+    assert (tmp_path / 'replay.mp4').stat().st_size > 10_000

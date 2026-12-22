@@ -3,6 +3,9 @@
 # Webcam gaze is only good to a few lines, so two signals are combined:
 #   sweeps - at the end of a line the eyes jump far left; each sweep = next line
 #   resync - if the gaze clearly sits on another line for a while, move there
+# It also learns the gaze's drift while you read (bx, by) and subtracts it:
+#   x - over a few seconds your gaze should centre on the column you're reading
+#   y - after each sweep, the line you just finished tells how far off you were
 # Works in layout coordinates (pages stacked), so scrolling doesn't move lines.
 from bisect import bisect_left
 from collections import deque
@@ -13,19 +16,25 @@ import numpy as np
 class TrackerParams:
     def __init__(self):
         self.histS = 2.5
-        self.initS = 0.5        # steady gaze needed to pick the first line
+        self.initS = 0.3        # steady gaze needed to pick the first line
         self.winS = 0.8    # median window for the absolute estimate
         self.bigN = 3       # this many lines away...
-        self.bigS = 1.0     # ...for this long -> resync
+        self.bigS = 0.6     # ...for this long -> resync
         self.smallS = 3.0   # 1-2 lines away on balance for this long -> resync
         self.sweepWin = 0.4
         self.sweepFrac = 0.35    # leftward jump as a fraction of the line width
         self.sweepPx = 120.0
-        self.debounce = 0.6
+        self.debounce = 0.45
         self.textWin = 1.0
-        self.textFrac = 0.6
+        self.textFrac = 0.5
         self.offN = 4.0     # further than this from any line = not on text
+        self.offPx = 150.0     # ...but never tighter than this many pixels (small text)
         self.timeout = 0.6     # no gaze for this long = not reading
+        self.biasWin = 6.0     # seconds of reading used for the x drift
+        self.xRate = 0.15      # how fast the x drift estimate moves
+        self.yRate = 0.0       # y drift learning off: a 1-line offset is unobservable and can lock in errors
+        self.maxBx = 0.6       # max x drift, in line widths
+        self.maxBy = 5.0       # max y drift, in lines
 
 
 class TrackerOutput:
@@ -61,6 +70,11 @@ class ReadingTracker:
         self.sweepT = -1e9
         self.seenT = -1e9
         self.until = -1e9
+        self.bx = 0.0
+        self.by = 0.0
+        self.raw = deque()     # (t, raw x, lineId) for the x drift
+        self.lineYs = []       # corrected y samples on the current line
+        self.biasT = -1e9
 
     def suppress(self, until):
         # ignore gaze while the page is moving
@@ -96,10 +110,16 @@ class ReadingTracker:
             return self.output(self.lineId is not None, None)
 
         if gaze is not None:
+            self.raw.append((t, gaze[0], self.lineId))
+            gaze = (gaze[0] - self.bx, gaze[1] - self.by)
             self.hist.append((t, gaze[0], gaze[1]))
             self.seenT = t
+            if self.lineId is not None:
+                self.lineYs.append(gaze[1])
         while self.hist and self.hist[0][0] < t - p.histS:
             self.hist.popleft()
+        while self.raw and self.raw[0][0] < t - p.biasWin:
+            self.raw.popleft()
 
         if not self.hist or t - self.seenT > p.timeout:
             self.since = None
@@ -120,6 +140,8 @@ class ReadingTracker:
                 event = 'init'
             return self.output(self.lineId is not None and near, event)
 
+
+        prev = self.lineId
 
         # return sweep -> next line
         if gaze is not None and self.isSweep(t):
@@ -155,7 +177,29 @@ class ReadingTracker:
                     event = 'resync'
                     self.offs.clear()
 
+        self.fixBias(t, event, prev)
         return self.output(self.onText(t), event)
+
+    def fixBias(self, t, event, prev):
+        p = self.p
+        w = float(np.median([l.width for l in self.lines]))
+
+        # x: where the gaze sits on average vs the middle of the line being read
+        if t - self.biasT >= 0.5:
+            self.biasT = t
+            dxs = [x - self.lines[lid].cx for _, x, lid in self.raw if lid is not None]
+            if len(dxs) >= 45:
+                target = float(np.median(dxs))
+                self.bx += p.xRate * (target - self.bx)
+                self.bx = max(-p.maxBx * w, min(p.maxBx * w, self.bx))
+
+        # y: a sweep confirms which line was just read, so its error is the drift left over
+        if event == 'sweep' and prev is not None and len(self.lineYs) >= 10:
+            res = float(np.median(self.lineYs)) - self.lines[prev].cy
+            self.by += p.yRate * res
+            self.by = max(-p.maxBy * self.lineH, min(p.maxBy * self.lineH, self.by))
+        if event is not None:
+            self.lineYs = []
 
     def isSweep(self, t):
         p = self.p
@@ -186,7 +230,12 @@ class ReadingTracker:
         mid = ln.x0 + 0.5 * ln.width
         # was at the end of the line, landed near the start, about one line down
         # (or onto the next line wherever it is, e.g. the next page)
-        return jump >= need and xPeak >= mid and xNow <= mid and (-1.5 <= dy <= 3.5 or onNext)
+        sweep = jump >= need and xPeak >= mid and xNow <= mid and (-1.5 <= dy <= 3.5 or onNext)
+
+        # two columns: from the end of the left column's last line to the top of the right one
+        col = nxt is not None and nxt.x0 > mid and xPeak >= mid \
+            and abs(xNow - nxt.x0) <= 0.4 * nxt.width and abs(yNow - nxt.cy) <= 3 * self.lineH
+        return sweep or col
 
     def onText(self, t):
         p = self.p
@@ -195,9 +244,10 @@ class ReadingTracker:
         if not pts:
             return False
 
+        tol = max(p.offN * self.lineH, p.offPx)
         cnt = 0
         for x, y in pts:
-            if ln.x0 - 0.2 * ln.width <= x <= ln.x1 + 0.2 * ln.width and abs(y - ln.cy) <= p.offN * self.lineH:
+            if ln.x0 - 0.2 * ln.width <= x <= ln.x1 + 0.2 * ln.width and abs(y - ln.cy) <= tol:
                 cnt += 1
         return cnt / len(pts) >= p.textFrac
 

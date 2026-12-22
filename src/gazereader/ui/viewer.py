@@ -3,7 +3,7 @@ from collections import OrderedDict
 
 import pymupdf
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QScrollArea, QWidget
 
 from ..controller import Mode
@@ -77,6 +77,40 @@ class PagesWidget(QWidget):
             p.drawEllipse(self.gaze, 9, 9)
 
 
+class Ring(QWidget):
+    # progress ring in a corner while you hold your gaze there (next / previous page)
+    def __init__(self, parent = None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.zone = None
+        self.frac = 0.0
+
+    def set(self, zone, frac):
+        if zone != self.zone or abs(frac - self.frac) > 0.02:
+            self.zone, self.frac = zone, frac
+            self.update()
+
+    def paintEvent(self, e):
+        if self.zone is None or self.frac <= 0:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx = self.width() - 46
+        cy = self.height() - 46 if self.zone == 'next' else 46
+        box = QRectF(cx - 26, cy - 26, 52, 52)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(31, 42, 68, 200))
+        p.drawEllipse(box)
+        p.setPen(QPen(QColor(242, 165, 65), 5))
+        p.drawArc(box.adjusted(4, 4, -4, -4), 90 * 16, -int(360 * 16 * self.frac))
+        f = QFont()
+        f.setPointSize(16)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(box, Qt.AlignmentFlag.AlignCenter, '↓' if self.zone == 'next' else '↑')
+
+
 class PdfView(QScrollArea):
     relaid = Signal()
 
@@ -94,6 +128,7 @@ class PdfView(QScrollArea):
         self.anim = QPropertyAnimation(self.verticalScrollBar(), b'value', self)
         self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.anim.finished.connect(lambda: setattr(self, 'auto', False))
+        self.ring = Ring(self.viewport())
 
     def setDoc(self, doc, perPage):
         self.pages.doc = doc
@@ -149,6 +184,7 @@ class PdfView(QScrollArea):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self.ring.setGeometry(self.viewport().rect())
         self.relayout()
 
     @property
@@ -169,7 +205,7 @@ class PdfView(QScrollArea):
     def top(self, i):
         return i * self.viewport().height() if self.mode is Mode.PAGE else self.pages.rects[i].top() - GAP
 
-    def goTo(self, y, ms = 450):
+    def goTo(self, y, ms = 300):
         sb = self.verticalScrollBar()
         y = max(sb.minimum(), min(sb.maximum(), int(y)))
         self.anim.stop()
@@ -186,12 +222,12 @@ class PdfView(QScrollArea):
         return y - self.sy
 
     def scrollBy(self, dy):
-        self.goTo(self.sy + dy, ms = 500)
+        self.goTo(self.sy + dy, ms = 280)
 
     def goPage(self, i):
         if self.pages.rects:
             i = max(0, min(len(self.pages.rects) - 1, i))
-            self.goTo(self.top(i), ms = 350)
+            self.goTo(self.top(i), ms = 250)
 
     def nextPg(self):
         self.goPage(self.shown() + 1)

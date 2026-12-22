@@ -91,19 +91,19 @@ class CalibrationSession:
         self.sh = sh
         self.samples = {}
         self.targets = {}
-        self.validation = set()
+        self.checks = set()
 
-    def add(self, tid, xy, vector, validation = False):
+    def add(self, tid, xy, vector, check = False):
         self.targets[tid] = xy
-        if validation:
-            self.validation.add(tid)
+        if check:
+            self.checks.add(tid)
         self.samples.setdefault(tid, []).append(np.asarray(vector, dtype = float))
 
     def tIds(self):
-        return [t for t, v in self.samples.items() if v and t not in self.validation]
+        return [t for t, v in self.samples.items() if v and t not in self.checks]
 
     def vIds(self):
-        return [t for t, v in self.samples.items() if v and t in self.validation]
+        return [t for t, v in self.samples.items() if v and t in self.checks]
 
     def arr(self, ids):
         X, Y = [], []
@@ -166,7 +166,7 @@ class CalibrationSession:
         path.write_text(json.dumps({
             'screen': [self.sw, self.sh],
             'targets': {str(k): v for k, v in self.targets.items()},
-            'validation': sorted(self.validation),
+            'validation': sorted(self.checks),
             'samples': {str(k): [s.tolist() for s in v] for k, v in self.samples.items()},
         }))
 

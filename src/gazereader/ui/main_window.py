@@ -11,7 +11,7 @@ from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence, QShortcu
 from PySide6.QtWidgets import QFileDialog, QLabel, QMainWindow, QMessageBox, QSizePolicy, QToolBar, QWidget
 
 from ..calibration import GazeCalibration
-from ..controller import Controller, Frame, Mode, Status
+from ..controller import Controller, Dwell, Frame, Mode, Status
 from ..filters import PointFilter
 from ..paths import CALIBRATION_PATH, SESSIONS_DIR
 from ..pdf_layout import getLines
@@ -27,8 +27,8 @@ STATUS_STYLE = {
     Status.NO_FACE: ('#c53030', '#fdecec'),
     Status.NOT_SET_UP: ('#c53030', '#fdecec'),
 }
-SCROLL_SETTLE_S = 0.6
-PAGE_SETTLE_S = 0.7
+SCROLL_SETTLE_S = 0.35
+PAGE_SETTLE_S = 0.4
 
 
 class MainWindow(QMainWindow):
@@ -38,11 +38,12 @@ class MainWindow(QMainWindow):
         self.resize(1200, 900)
         self.source = source   # 'camera' | 'mouse'
         self.worker = worker
-        self.calibration = None if recal else GazeCalibration.load(CALIBRATION_PATH)
+        self.cal = None if recal else GazeCalibration.load(CALIBRATION_PATH)
         self.calWin = None
         self.filter = PointFilter()
         self.tracker = ReadingTracker()
-        self.controller = Controller()
+        self.ctrl = Controller()
+        self.dwell = Dwell()
         self.mode = Mode.SCROLL
         self.hl = True
         self.docPath = None
@@ -51,6 +52,7 @@ class MainWindow(QMainWindow):
         self.st = None
         self.blockT = 0.0   # swallow keys right after setup closes
         self.errT = -1e9
+        self.closing = False
 
         self.view = PdfView()
         self.setCentralWidget(self.view)
@@ -69,7 +71,7 @@ class MainWindow(QMainWindow):
             worker.featsReady.connect(self.onFeats)
             worker.failed.connect(self.camFail)
             worker.start()
-            if self.calibration is None:
+            if self.cal is None:
                 QTimer.singleShot(400, self.calibrate)
         else:
             self.mouseT = QTimer(self, interval = 33, timeout = self.onMouse)
@@ -135,6 +137,8 @@ class MainWindow(QMainWindow):
         self.savePos()
         doc = pymupdf.open(path)
         self.docPath = path
+        if self.recorder:
+            self.recorder.doc(path)
         self.setWindowTitle(f'GazeReader · {path.name}')
         self.tracker.reset()
         self.view.setDoc(doc, getLines(doc))
@@ -186,29 +190,44 @@ class MainWindow(QMainWindow):
 
     def goNext(self):
         self.view.nextPg()
-        self.controller.manual(time.monotonic())
+        self.ctrl.manual(time.monotonic())
 
     def goPrev(self):
         self.view.prevPg()
-        self.controller.manual(time.monotonic())
+        self.ctrl.manual(time.monotonic())
 
     def undo(self):
         if self.undoY is None:
             return
         self.view.goTo(self.undoY)
         self.tracker.suppress(time.monotonic() + SCROLL_SETTLE_S)
-        self.controller.manual(time.monotonic() + 1.5)
+        self.ctrl.manual(time.monotonic() + 1.5)
         self.undoY = None
         self.say('Undone')
 
+    def turn(self, t, step):
+        pg = max(0, min(self.view.shown() + step, len(self.view.pages.rects) - 1))
+        if pg == self.view.shown():
+            return
+        self.undoY = self.view.sy
+        self.view.goPage(pg)
+        first = next((l.id for l in self.view.lines if l.page == pg), None)
+        if first is not None:
+            self.tracker.jumpTo(first)   # carry on reading from the top of that page
+        self.tracker.suppress(t + PAGE_SETTLE_S)
+        self.ctrl.manual(t)
+        self.say('Next page' if step > 0 else 'Previous page')
+
     def onScroll(self, value):
         if not self.view.auto:
-            self.controller.manual(time.monotonic())
+            self.ctrl.manual(time.monotonic())
 
     def onRelaid(self):
         self.tracker.setLines(self.view.lines)
         if self.recorder:
-            self.recorder.layout(self.view.lines, self.view.viewport().height())
+            vp = self.view.viewport()
+            pages = [[r.x(), r.y(), r.width(), r.height()] for r in self.view.pages.rects]
+            self.recorder.layout(self.view.lines, vp.height(), vp.width(), self.view.pages.zoom, pages)
 
     def calibrate(self):
         if self.worker is None or self.calWin is not None:
@@ -222,7 +241,7 @@ class MainWindow(QMainWindow):
 
     def calDone(self, cal):
         cal.save(CALIBRATION_PATH)
-        self.calibration = cal
+        self.cal = cal
         self.filter.reset()
         self.tracker.reset()
         self.calClosed()
@@ -230,7 +249,7 @@ class MainWindow(QMainWindow):
 
     def calCancel(self):
         self.calClosed()
-        if self.calibration is None:
+        if self.cal is None:
             self.say('Setup cancelled · press C to set up and start following', 4000)
 
     def calClosed(self):
@@ -254,20 +273,22 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, 'Camera unavailable', msg)
 
     def onFeats(self, f):
+        if self.closing:   # frames still queued while the window shuts
+            return
         if self.calWin is not None:
             self.calWin.onFeats(f)
             return
-        if self.calibration is None:
+        if self.cal is None:
             self.setSt(Status.NOT_SET_UP)
             return
 
         try:
             sp = None
             if f.valid:
-                x, y = self.calibration.predict(f.vector)
+                x, y = self.cal.predict(f.vector)
                 if math.isfinite(x) and math.isfinite(y):
                     # keep wild predictions bounded (they just mean "looking off screen")
-                    w, h = self.calibration.sw, self.calibration.sh
+                    w, h = self.cal.sw, self.cal.sh
                     x = min(max(x, -0.5 * w), 1.5 * w)
                     y = min(max(y, -0.5 * h), 1.5 * h)
                     sp = self.filter(f.t, x, y)
@@ -285,6 +306,7 @@ class MainWindow(QMainWindow):
     def process(self, t, face, sp, features = None):
         vp = self.view.viewport()
         lp = None
+        local = None
         if sp is not None:
             local = vp.mapFromGlobal(QPoint(int(sp[0]), int(sp[1])))
             if vp.rect().adjusted(-60, -60, 60, 60).contains(local):   # looking at the page area
@@ -300,7 +322,7 @@ class MainWindow(QMainWindow):
                       bool(ln and ln.last),
                       self.view.shown(), vp.height(), self.mode,
                       nxt.cy - self.view.sy if nxt else None)
-        status, actions = self.controller.update(frame)
+        status, actions = self.ctrl.update(frame)
 
         for a in actions:
             if a.kind == 'scrollBy':
@@ -316,6 +338,15 @@ class MainWindow(QMainWindow):
                 self.tracker.suppress(t + PAGE_SETTLE_S)
                 self.say('Page turned · press U to undo')
 
+        # corner glances: hold bottom-right for the next page, top-right for the previous
+        zone, frac, fired = None, 0.0, None
+        if self.mode is not Mode.PAUSED and face and not actions:
+            pt = (local.x(), local.y()) if local is not None else None
+            zone, frac, fired = self.dwell.update(t, pt, vp.width(), vp.height())
+        self.view.ring.set(zone, frac)
+        if fired:
+            self.turn(t, 1 if fired == 'next' else -1)
+
         self.setSt(status)
         pages = self.view.pages
         pages.highlight = ln if self.hl and self.mode is not Mode.PAUSED else None
@@ -329,14 +360,22 @@ class MainWindow(QMainWindow):
                                  shown = frame.shown, feat = feat,
                                  screen = list(sp) if sp else None,
                                  layout = list(lp) if lp else None,
-                                 line = out.lineId, status = status.value, actions = [a.kind for a in actions])
+                                 line = out.lineId, status = status.value,
+                                 actions = [a.kind for a in actions] + (['turn' + fired.capitalize()] if fired else []))
 
     def closeEvent(self, e):
+        self.closing = True
         self.savePos()
         if self.worker is not None:
+            # stop listening first: frames already queued must not reach a closed recording
+            try:
+                self.worker.featsReady.disconnect(self.onFeats)
+            except (RuntimeError, TypeError):
+                pass
             self.worker.stop()
         if self.recorder:
             self.recorder.close()
+            self.recorder = None
         if self.calWin is not None:
             self.calWin.close()
         super().closeEvent(e)

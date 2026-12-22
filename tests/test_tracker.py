@@ -73,3 +73,26 @@ def testSuppress():
     for tt, g in stare(far.cx, far.cy, 0.9, t0 = 0.0):
         tr.update(tt, g)
     assert tr.lineId == 10
+
+
+def testDriftX():
+    # gaze reads 200 px too far right (like the first real session): drift gets learned and removed
+    lines = mkLines(40)
+    tr = ReadingTracker(lines)
+    res = run(tr, readSim(lines, start = 2, count = 25, ny = 28, bx = 200))
+    pairs = [(o.lineId, true) for _, o, true in res if o.lineId is not None]
+    assert np.mean([lid == true for lid, true in pairs]) > 0.85
+    assert abs(tr.bx - 200) < 60, tr.bx
+
+
+def testColumns():
+    # two columns: after the left column's last line, reading continues at the top of the right one
+    from gazereader.pdf_layout import LayoutLine
+    lines = []
+    for col, (x0, x1) in enumerate(((100, 450), (550, 900))):
+        for i in range(12):
+            y0 = 50 + i * 28
+            lines.append(LayoutLine(len(lines), 0, x0, y0, x1, y0 + 20, col == 1 and i == 11))
+    tr = ReadingTracker(lines)
+    run(tr, readSim(lines, start = 0, count = 20, ny = 20))
+    assert tr.lineId is not None and tr.lineId >= 17, tr.lineId

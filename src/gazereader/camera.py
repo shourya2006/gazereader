@@ -120,15 +120,15 @@ class CameraWorker(QThread):
                 h, w = frame.shape[:2]
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 res = landmarker.detect_for_video(mp.Image(image_format = mp.ImageFormat.SRGB, data = rgb), ts)
-                brightness = float(cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY).mean())
+                bright = float(cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY).mean())
 
                 pts = None
-                feats = FaceFeatures(t, False, brightness = brightness)
+                feats = FaceFeatures(t, False, bright = bright)
                 if res.face_landmarks:
                     pts = toPx(res.face_landmarks[0], w, h)
                     try:
                         vec, openness = getFeats(pts, w, h)
-                        feats = FaceFeatures(t, True, vec, openness, blink.update(openness), brightness)
+                        feats = FaceFeatures(t, True, vec, openness, blink.update(openness), bright)
                     except ValueError:
                         pass
                 self.featsReady.emit(feats)

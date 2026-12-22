@@ -63,7 +63,7 @@ class CalibrationWindow(QWidget):
         if SETTLE_S <= elapsed <= SETTLE_S + COLLECT_S + EXTRA_S:
             x, y = self.targets[self.idx]
             g = self.mapToGlobal(QPointF(x, y))
-            self.session.add(self.idx, (g.x(), g.y()), f.vector, validation = self.idx >= self.nTrain)
+            self.session.add(self.idx, (g.x(), g.y()), f.vector, check = self.idx >= self.nTrain)
 
     def begin(self):
         screen = self.screen().geometry()
@@ -165,7 +165,7 @@ class CalibrationWindow(QWidget):
             tip, color = 'Waiting for the camera...', MUTED
         elif not f.face:
             tip, color = "I can't see your face. Move into the oval.", AMBER
-        elif f.brightness < 60:
+        elif f.bright < 60:
             tip, color = "It's a bit dark. Try facing a window or a lamp.", AMBER
         else:
             tip, color = 'Looks good! Press Space (or click), then follow each dot with your eyes.', TEAL

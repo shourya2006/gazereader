@@ -18,13 +18,13 @@ NUM_FEATURES = len(FEATURE_NAMES)
 
 
 class FaceFeatures:
-    def __init__(self, t, face, vector = None, openness = 0.0, blink = False, brightness = 0.0):
+    def __init__(self, t, face, vector = None, openness = 0.0, blink = False, bright = 0.0):
         self.t = t
         self.face = face
         self.vector = vector
         self.openness = openness
         self.blink = blink
-        self.brightness = brightness
+        self.bright = bright
 
     @property
     def valid(self):

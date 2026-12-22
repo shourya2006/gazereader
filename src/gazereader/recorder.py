@@ -16,14 +16,20 @@ class Recorder:
         self.path = folder / time.strftime('session-%Y%m%d-%H%M%S.jsonl')
         self.f = self.path.open('w')
 
-    def layout(self, lines, vh):
-        self.write({'type': 'layout', 'vh': vh,
+    def doc(self, path):
+        self.write({'type': 'doc', 'path': str(path)})
+
+    def layout(self, lines, vh, vw = None, zoom = None, pages = None):
+        # pages = [x, y, w, h] of each page in the layout, so a replay can draw the real PDF
+        self.write({'type': 'layout', 'vh': vh, 'vw': vw, 'zoom': zoom, 'pages': pages,
                     'lines': [[l.id, l.page, l.x0, l.y0, l.x1, l.y1, l.last] for l in lines]})
 
     def sample(self, **fields):
         self.write({'type': 'sample', **fields})
 
     def write(self, rec):
+        if self.f.closed:
+            return
         self.f.write(json.dumps(rec, separators = (',', ':')) + '\n')
 
     def close(self):
@@ -32,13 +38,15 @@ class Recorder:
 
 def replay(path, verbose = False):
     tracker = ReadingTracker()
-    controller = Controller()
+    ctrl = Controller()
     lines = []
     vh = 800.0
     cnt = {'samples': 0, 'sweep': 0, 'resync': 0, 'init': 0, 'scrollBy': 0, 'nextPg': 0}
 
     for raw in path.open():
         rec = json.loads(raw)
+        if rec['type'] == 'doc':
+            continue
         if rec['type'] == 'layout':
             lines = [LayoutLine(*l) for l in rec['lines']]
             vh = rec['vh']
@@ -60,11 +68,11 @@ def replay(path, verbose = False):
                       bool(ln and ln.last),
                       rec.get('shown', 0), vh, Mode(rec.get('mode', 'scroll')),
                       nxt.cy - rec['scroll'] if nxt else None)
-        status, actions = controller.update(frame)
+        status, actions = ctrl.update(frame)
         for a in actions:
             cnt[a.kind] += 1
             if a.kind == 'scrollBy':
-                tracker.suppress(t + 0.6)
+                tracker.suppress(t + 0.35)   # same settle time as the app
 
         if verbose and (out.event or actions):
             print(f'{t:9.2f}s line={out.lineId} event={out.event} status={status.value} actions={actions}')

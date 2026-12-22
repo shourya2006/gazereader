@@ -32,12 +32,12 @@ class ControllerParams:
         self.low = 0.75       # line below 75% of the view -> too low
         self.high = 0.2       # line above 20% of the view -> too high
         self.target = 0.5     # either way, bring it back to the middle
-        self.cooldown = 0.9   # min time between automatic actions
+        self.cooldown = 0.5   # min time between automatic actions
         self.lostS = 0.5
-        self.waitS = 0.8
-        self.resumeS = 0.8    # reading this long after an interruption -> following
+        self.waitS = 1.0
+        self.resumeS = 0.4    # reading this long after an interruption -> following
         self.turnAt = 0.65    # on the last line, this far along...
-        self.turnS = 0.5      # ...for this long -> next page
+        self.turnS = 0.3      # ...for this long -> next page
         self.hiddenAt = 0.92  # next line counts as hidden below this fraction of the view
         self.endAt = 0.6
 
@@ -134,3 +134,49 @@ class Controller:
             self.actT = f.t
             self.endT = None
         return self.status, res
+
+
+class Dwell:
+    # Look at a corner and hold it to act: bottom-right = next page, top-right = previous.
+    # Holding (not glancing) is what keeps normal reading from triggering it.
+    def __init__(self, holdS = 1.0, size = 0.16, margin = 60, grace = 0.2):
+        self.holdS = holdS
+        self.size = size       # corner zone, as a fraction of the view
+        self.margin = margin   # px beyond the window edge that still counts (gaze noise)
+        self.grace = grace     # a flicker out of the corner this short doesn't reset the hold
+        self.zone = None
+        self.since = None
+        self.inT = -1e9
+        self.armed = True
+
+    def which(self, x, y, w, h):
+        # only the corner itself: looking past the window (keyboard, desk, menu bar) isn't a corner
+        m = self.margin
+        if not (1 - self.size) * w <= x <= w + m:
+            return None
+        if (1 - self.size) * h <= y <= h + m:
+            return 'next'
+        if -m <= y <= self.size * h:
+            return 'prev'
+        return None
+
+    def update(self, t, pt, w, h):
+        # pt in view coordinates; returns (zone, 0..1, fired)
+        zone = self.which(pt[0], pt[1], w, h) if pt is not None else None
+        if zone is not None:
+            self.inT = t
+        elif self.zone is not None and t - self.inT <= self.grace:
+            zone = self.zone
+
+        if zone != self.zone:
+            self.zone = zone
+            self.since = t
+            self.armed = True
+        if zone is None:
+            return None, 0.0, None
+
+        frac = min(1.0, (t - self.since) / self.holdS)
+        if frac >= 1.0 and self.armed:
+            self.armed = False   # look away from the corner to use it again
+            return zone, 1.0, zone
+        return zone, frac if self.armed else 0.0, None

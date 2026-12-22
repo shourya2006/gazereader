@@ -15,7 +15,7 @@ def mkLines(n = 40, x0 = 100, x1 = 900, top = 50, height = 20, spacing = 28, per
     return lines
 
 
-def readSim(lines, start, count, t0 = 0.0, fps = 30.0, nx = 25.0, ny = 28.0,
+def readSim(lines, start, count, t0 = 0.0, fps = 30.0, nx = 25.0, ny = 28.0, bx = 0.0,
             fixN = 6, fixS = 0.25, bias = 0.0, seed = 0):
     # yields (t, (x, y), trueLineId)
     rng = np.random.default_rng(seed)
@@ -24,7 +24,7 @@ def readSim(lines, start, count, t0 = 0.0, fps = 30.0, nx = 25.0, ny = 28.0,
         ln = lines[lid]
         for fx in np.linspace(ln.x0 + 0.05 * ln.width, ln.x1 - 0.05 * ln.width, fixN):
             for _ in range(int(fixS * fps)):
-                yield t, (fx + rng.normal(0, nx), ln.cy + bias + rng.normal(0, ny)), lid
+                yield t, (fx + bx + rng.normal(0, nx), ln.cy + bias + rng.normal(0, ny)), lid
                 t += 1.0 / fps
 
 
